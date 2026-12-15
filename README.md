@@ -39,6 +39,30 @@ uv sync
 uv run uvicorn app.main:app --reload --port 1305
 ```
 
+## Company LLM gateway
+
+Both providers can go through a company gateway or proxy instead of the provider's own API. Point
+`LLM_BASE_URL` at the gateway: for `LLM_PROVIDER=openai`, the URL the gateway gives for OpenAI-style chat
+completions (`.../v1`); for `anthropic`, the URL in front of the Anthropic Messages API (without `/v1`).
+Then describe what the gateway expects:
+
+| Setting | Use | Example |
+| --- | --- | --- |
+| `LLM_AUTH_HEADER` | Header the gateway reads the key from, instead of the provider's own (`Authorization: Bearer` for openai, `x-api-key` for anthropic). The key in `LLM_API_KEY` is then sent only in this header. | `api-key`, `X-Gateway-Key`, `Authorization` |
+| `LLM_AUTH_PREFIX` | Word before the key in that header; empty sends the key alone | `Bearer`, `Token` |
+| `LLM_EXTRA_HEADERS` | JSON object of headers added to every request (team, project or cost-center tags). Keys are refused here; use `LLM_API_KEY`. | `{"X-Team": "lab", "X-Cost-Center": "4711"}` |
+| `LLM_EXTRA_QUERY` | JSON object of query parameters added to every request | `{"api-version": "2024-10-21"}` |
+| `LLM_CA_BUNDLE` | CA bundle for a gateway signed by a company CA (or `LLM_TLS_VERIFY=false`, for testing only) | `/etc/ssl/certs/company-ca.pem` |
+| `PROXY_URL` | HTTP proxy between the chatbot and the gateway | `http://proxy.corp:3128` |
+
+Azure OpenAI, for example: `LLM_PROVIDER=openai`,
+`LLM_BASE_URL=https://<resource>.openai.azure.com/openai/deployments/<deployment>`, `LLM_AUTH_HEADER=api-key`,
+`LLM_EXTRA_QUERY={"api-version": "2024-10-21"}`.
+
+The gateway must pass tool calls through and return token usage in its responses, or the usage report and
+the token limits see zero. Not covered: gateways that need a short-lived token fetched first (OAuth client
+credentials) or a client certificate (mutual TLS).
+
 ## Token usage and budget
 
 Every answered message is measured: model calls, tool calls, input tokens (uncached, cache reads and cache

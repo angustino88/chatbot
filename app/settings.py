@@ -44,6 +44,32 @@ class Settings(BaseSettings):
         default=None, description="Optional HTTP proxy for LLM calls"
     )
     LLM_TIMEOUT_SECONDS: float = Field(default=45.0, gt=0)
+    # Company gateway or proxy in front of the provider -------------------------
+    LLM_AUTH_HEADER: str | None = Field(
+        default=None,
+        pattern=r"^[A-Za-z0-9-]{1,64}$",
+        description="Send LLM_API_KEY in this header instead of the provider's own (e.g. api-key, X-Gateway-Key)",
+    )
+    LLM_AUTH_PREFIX: str = Field(
+        default="",
+        max_length=32,
+        description="Word before the key in LLM_AUTH_HEADER, e.g. Bearer; empty sends the key alone",
+    )
+    LLM_EXTRA_HEADERS: dict[str, str] = Field(
+        default_factory=dict,
+        description='JSON object of headers added to every LLM request, e.g. {"X-Team": "lab"}',
+    )
+    LLM_EXTRA_QUERY: dict[str, str] = Field(
+        default_factory=dict,
+        description='JSON object of query parameters added to every LLM request, e.g. {"api-version": "2024-10-21"}',
+    )
+    LLM_TLS_VERIFY: bool = Field(
+        default=True, description="Verify the LLM endpoint's TLS certificate"
+    )
+    LLM_CA_BUNDLE: str | None = Field(
+        default=None,
+        description="CA bundle path for a gateway with a private (company) CA",
+    )
     LLM_MAX_OUTPUT_TOKENS: int = Field(
         default=4096,
         ge=256,
@@ -120,7 +146,20 @@ class Settings(BaseSettings):
     def _openai_needs_base_url(self) -> "Settings":
         if self.LLM_PROVIDER == "openai" and not self.LLM_BASE_URL:
             raise ValueError("LLM_BASE_URL is required when LLM_PROVIDER=openai")
+        key_headers = {"authorization", "x-api-key", "api-key"}
+        if self.LLM_AUTH_HEADER:
+            key_headers.add(self.LLM_AUTH_HEADER.lower())
+        if key_headers & {name.lower() for name in self.LLM_EXTRA_HEADERS}:
+            raise ValueError(
+                "Put the key in LLM_API_KEY (and LLM_AUTH_HEADER), not in LLM_EXTRA_HEADERS"
+            )
         return self
+
+    @property
+    def llm_verify(self) -> bool | str:
+        if self.LLM_CA_BUNDLE:
+            return self.LLM_CA_BUNDLE
+        return self.LLM_TLS_VERIFY
 
     @property
     def labmango_verify(self) -> bool | str:

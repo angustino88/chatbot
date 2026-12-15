@@ -1,11 +1,21 @@
-# Lab Booking Chatbot
+# LabMango booking assistant
 
-A conversational assistant for booking, updating, and cancelling lab equipment reservations over a WebSocket connection. It uses FastAPI, Pydantic AI, Redis, and a configurable OpenAI-compatible LLM provider.
+A chat assistant for LabMango bench bookings, served over a WebSocket. Users can find free benches, book
+them, view, move or cancel their own bookings, ask about the booking rules and check how busy the lab is.
 
-## Quick Start
+It is a FastAPI service with one [Pydantic AI](https://ai.pydantic.dev) tool-calling agent. The agent works
+on the LabMango REST API (`/api/labs/bench-bookings`, `/api/labs/benches/availability`, ...) as the signed-in
+user, so the backend applies that user's permissions. Conversation state lives in Redis.
 
-1. Copy [.env.example](.env.example) to a local environment file named `.env` and replace the sample LLM settings. Configure the booking API URL so it is reachable from the app; loopback inside a container refers to the container itself.
-2. For a container deployment, install Docker with Compose v2 and start the development stack:
+Version 2 is a rewrite for the redesigned LabMango backend (bench bookings). v1 used
+`/labs/lab-bookings`, `/labs/lab-informations` and `/labs/lab-dashboard/summary`. The first two no longer
+exist, and `/labs/lab-dashboard` is now the leaderboard.
+
+## Quick start
+
+1. Copy [.env.example](.env.example) to `.env`. Set `LABMANGO_API_URL` (including `/api`) and the LLM settings.
+   The model must support tool calling.
+2. Start the development stack:
 
    ```bash
    docker compose -f docker-compose.dev.yml up --build
@@ -17,51 +27,62 @@ A conversational assistant for booking, updating, and cancelling lab equipment r
 | WebSocket (via Nginx) | `ws://localhost:1306/ws/booking` |
 | Health check | `http://localhost:1305/health` |
 
-For local Python development, see the [deployment guide](docs/deployment-guide.md#option-2-local-python-no-docker).
+Local development without Docker needs Python 3.10+, [uv](https://docs.astral.sh/uv/) and a Redis server:
 
-## WebSocket Protocol
-
-Connect to `/ws/booking` and send an `auth` message first:
-
-```json
-{
-  "type": "auth",
-  "token": "<booking-api-token>",
-  "tab_id": "<client-generated-uuid>",
-  "utc_offset_minutes": 0
-}
+```bash
+uv sync
+uv run uvicorn app.main:app --reload --port 1305
 ```
 
-After `auth_success`, send text in a `user_message`:
+## WebSocket protocol
+
+The protocol is unchanged from v1, so the existing LabMango web chat widget works as it is.
+
+The first frame must be `auth`, within 10 seconds. The token is the user's LabMango access token. The
+chatbot checks it with `GET /api/users/me`.
 
 ```json
-{ "type": "user_message", "text": "Book Lab A tomorrow at 2 pm for two hours" }
+{ "type": "auth", "token": "<jwt>", "tab_id": "<uuid per browser tab>",
+  "utc_offset_minutes": 420, "time_zone": "Asia/Ho_Chi_Minh" }
 ```
 
-The assistant responds with `bot_message` messages, which may include `choices`. Reply to server `ping` messages with `pong` to keep the connection open.
+`time_zone` (IANA name) is optional and new in v2. When it is given, it is used instead of
+`utc_offset_minutes`, so daylight-saving changes are handled.
 
-## Capabilities
+| Direction | Frame | Notes |
+| --- | --- | --- |
+| → | `{"type": "user_message", "text": "..."}` | `/menu` restarts the conversation, `/exit` deletes it |
+| → | `ping` / `pong` | Keep-alive. The server pings every 15 s and closes after 35 s of silence |
+| ← | `auth_success` `{session_id}` | Followed by a greeting, or by the last answer when reconnecting |
+| ← | `auth_error` `{message, error_code}` | `INVALID_AUTH_FORMAT`, `AUTH_TIMEOUT`, `INVALID_TOKEN`, `TOKEN_EXPIRED`, `UPSTREAM_UNAVAILABLE`, `UPSTREAM_ERROR` |
+| ← | `bot_state` `{status}` | Progress such as "Searching for free benches…" |
+| ← | `bot_message` `{text, choices, is_complete}` | Plain text. When `choices` is set, the user answers with one of them |
+| ← | `session_cleared` | After `/exit` |
 
-- Create, update, cancel, or list lab bookings.
-- Check lab availability.
-- Ask questions about the supplied lab policy documents. Replace the bundled examples with your approved policies before deployment.
+`TOKEN_EXPIRED` means the backend rejected the token in the middle of a conversation. The client should
+reconnect with a fresh token. The conversation, including any unconfirmed booking, is kept.
+
+## How bookings are made safely
+
+The model can only **propose** a booking, a change or a cancellation. A proposal runs the backend's
+`POST /labs/bench-bookings/actions/check`, which writes nothing. The details are then shown to the user
+with **Confirm / Change details / Discard** buttons. Only an exact `Confirm` as the very next message
+carries out the write. Any other message drops the proposal. Every proposal has its own
+`Idempotency-Key`, so a repeated confirmation, for example after a reconnect, cannot book twice.
+
+See [docs/architecture.md](docs/architecture.md) for the design.
 
 ## Development
 
 ```bash
-uv sync
-uv run pytest
-uv run pytest -m "not integration"
-uv run pre-commit run --all-files
+uv run pytest                       # unit and protocol tests; no LLM, Redis or backend needed
+uv run pre-commit run --all-files   # ruff, formatting, gitleaks
 ```
 
-## Documentation
+The tests use a scripted model (`pydantic_ai.models.function.FunctionModel`) and a mocked LabMango API
+(`respx`).
 
-- [Deployment guide](docs/deployment-guide.md)
-- [System architecture](docs/system-architecture.md)
-- [Codebase summary](docs/codebase-summary.md)
-- [Coding standards](docs/code-standards.md)
-- [Project overview](docs/project-overview-pdr.md)
-- [Roadmap](docs/project-roadmap.md)
+The lab guidelines in [app/assistant/knowledge](app/assistant/knowledge) are examples. Replace them with
+your approved policies before deployment.
 
 No license is granted by this README. Confirm that you have permission before redistributing the project.

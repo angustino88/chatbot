@@ -1,0 +1,225 @@
+"""One user turn: slash commands, the confirmation gate, or an agent run.
+
+The engine is the only code that executes a write. It does so when the message right after a proposal is
+exactly the Confirm button; any other message drops the proposal.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from dataclasses import dataclass, field
+from typing import Any
+
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelMessagesTypeAdapter,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    UserPromptPart,
+)
+from pydantic_ai.models import Model
+
+from app.assistant import actions
+from app.assistant.agent import agent
+from app.assistant.clock import Clock
+from app.assistant.deps import AssistantDeps, SessionExpired, StatusCallback
+from app.labmango.client import ApiError, LabMangoClient
+from app.labmango.models import CurrentUser
+
+from .store import SessionState, SessionStore
+
+logger = logging.getLogger(__name__)
+
+MENU = "/menu"
+EXIT = "/exit"
+MAX_MESSAGE_CHARS = 2000
+
+TROUBLE = "Sorry, I ran into a problem answering that. Please try again in a moment."
+
+
+def bot_message(
+    text: str, *, choices: list[str] | None = None, is_complete: bool = False
+) -> dict[str, Any]:
+    return {
+        "type": "bot_message",
+        "text": text,
+        "is_complete": is_complete,
+        "choices": choices or None,
+    }
+
+
+def greeting(user: CurrentUser) -> dict[str, Any]:
+    return bot_message(
+        f"Hi {user.name}! I'm the LabMango booking assistant. I can find a free bench and book it, "
+        "show, move or cancel your bookings, explain the booking rules, and tell you how busy the lab is. "
+        "What do you need?"
+    )
+
+
+def trim_history(messages: list[ModelMessage], max_turns: int) -> list[ModelMessage]:
+    """Keep the last ``max_turns`` user turns. Cuts only before a user prompt, so tool calls stay paired."""
+    starts = [
+        i
+        for i, msg in enumerate(messages)
+        if isinstance(msg, ModelRequest)
+        and any(isinstance(p, UserPromptPart) for p in msg.parts)
+    ]
+    if len(starts) <= max_turns:
+        return messages
+    return messages[starts[-max_turns] :]
+
+
+@dataclass
+class Conversation:
+    key: str
+    store: SessionStore
+    client: LabMangoClient
+    user: CurrentUser
+    clock: Clock
+    model: Model
+    max_turns: int = 12
+    turn_timeout: float = 90.0
+    cache: dict[str, Any] = field(default_factory=dict)
+
+    async def _state(self) -> SessionState:
+        state = await self.store.load(self.key)
+        if state is None or state.user_id != self.user.id:
+            state = SessionState(user_id=self.user.id)
+        return state
+
+    async def _finish(
+        self, state: SessionState, message: dict[str, Any]
+    ) -> list[dict[str, Any]]:
+        state.last_bot = message
+        await self.store.save(self.key, state)
+        return [message]
+
+    async def session_id(self) -> str:
+        state = await self._state()
+        await self.store.save(self.key, state)
+        return state.session_id
+
+    async def opening(self) -> list[dict[str, Any]]:
+        """Replay the last answer on reconnect (with its buttons), or greet a new session."""
+        state = await self._state()
+        if state.last_bot:
+            return [state.last_bot]
+        return await self._finish(state, greeting(self.user))
+
+    async def reset(self) -> list[dict[str, Any]]:
+        state = SessionState(
+            user_id=self.user.id, session_id=(await self._state()).session_id
+        )
+        return await self._finish(state, greeting(self.user))
+
+    async def end(self) -> None:
+        await self.store.delete(self.key)
+
+    async def handle(self, text: str, status: StatusCallback) -> list[dict[str, Any]]:
+        """Answer one user message. Raises :class:`SessionExpired` when the token is no longer valid."""
+        text = text.strip()[:MAX_MESSAGE_CHARS]
+        if not text:
+            return []
+        if text == MENU:
+            return await self.reset()
+
+        state = await self._state()
+        pending, state.pending = state.pending, None
+
+        if pending is not None and text == actions.CONFIRM:
+            return await self._confirm(state, pending, status)
+        if pending is not None and text == actions.DISCARD:
+            reply = "Okay, nothing was changed. What else can I do for you?"
+            self._record(state, text, reply)
+            return await self._finish(state, bot_message(reply))
+        if pending is not None and text == actions.EDIT:
+            reply = "Sure, what would you like to change?"
+            self._record(state, text, reply)
+            return await self._finish(state, bot_message(reply))
+        return await self._run_agent(state, text, status)
+
+    # Internals ---------------------------------------------------------------
+
+    def _history(self, state: SessionState) -> list[ModelMessage]:
+        try:
+            return list(ModelMessagesTypeAdapter.validate_json(state.history))
+        except ValueError:
+            logger.warning("Dropping unreadable history for %s", self.key)
+            return []
+
+    def _set_history(self, state: SessionState, messages: list[ModelMessage]) -> None:
+        trimmed = trim_history(messages, self.max_turns)
+        state.history = ModelMessagesTypeAdapter.dump_json(trimmed).decode()
+
+    def _record(self, state: SessionState, user_text: str, reply: str) -> None:
+        """Add an exchange the agent did not run (a button press) so later turns know about it."""
+        history = self._history(state)
+        history.append(ModelRequest(parts=[UserPromptPart(content=user_text)]))
+        history.append(ModelResponse(parts=[TextPart(content=reply)]))
+        self._set_history(state, history)
+
+    async def _confirm(
+        self,
+        state: SessionState,
+        pending: actions.PendingAction,
+        status: StatusCallback,
+    ):
+        await status("Saving…")
+        try:
+            booking = await actions.execute(pending, self.client)
+        except ApiError as exc:
+            if exc.is_unauthorized:
+                state.pending = pending  # keep it: a reconnect with a fresh token can still confirm it
+                await self.store.save(self.key, state)
+                raise SessionExpired() from exc
+            logger.info("Confirmed %s refused: %s", pending.kind, exc.code)
+            reply = f"That didn't go through: {exc.describe()}\nShall I look for another option?"
+            self._record(state, actions.CONFIRM, reply)
+            return await self._finish(state, bot_message(reply))
+        reply = actions.describe_result(pending, booking, self.clock)
+        self._record(state, actions.CONFIRM, reply)
+        return await self._finish(state, bot_message(reply, is_complete=True))
+
+    async def _run_agent(self, state: SessionState, text: str, status: StatusCallback):
+        deps = AssistantDeps(
+            client=self.client,
+            user=self.user,
+            clock=self.clock,
+            status=status,
+            cache=self.cache,
+        )
+        await status("Thinking…")
+        try:
+            result = await asyncio.wait_for(
+                agent.run(
+                    text,
+                    deps=deps,
+                    model=self.model,
+                    message_history=self._history(state),
+                ),
+                timeout=self.turn_timeout,
+            )
+        except SessionExpired:
+            raise
+        except asyncio.TimeoutError:
+            logger.warning("Agent run timed out for %s", self.key)
+            return await self._finish(state, bot_message(TROUBLE))
+        except Exception:
+            logger.exception("Agent run failed for %s", self.key)
+            return await self._finish(state, bot_message(TROUBLE))
+
+        self._set_history(state, result.all_messages())
+        reply = result.output.strip()
+        if deps.pending is not None:
+            state.pending = deps.pending
+            body = (
+                f"{reply}\n\n{deps.pending.summary}" if reply else deps.pending.summary
+            )
+            return await self._finish(
+                state, bot_message(body, choices=list(actions.CONFIRMATION_CHOICES))
+            )
+        return await self._finish(
+            state, bot_message(reply or TROUBLE, choices=deps.choices or None)
+        )

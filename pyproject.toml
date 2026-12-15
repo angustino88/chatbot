@@ -1,7 +1,7 @@
 [project]
 name = "lab-booking-chatbot"
-version = "0.1.0"
-description = "Conversational lab booking and availability assistant"
+version = "2.0.0"
+description = "LabMango booking assistant: a WebSocket chat over the LabMango bench-booking API"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -9,7 +9,6 @@ dependencies = [
     "pydantic-ai-slim[openai]>=1.64.0",
     "pydantic-settings>=2.12.0",
     "python-dotenv>=1.2.1",
-    "rapidfuzz>=3.14.3",
     "redis>=7.1.0",
     "tzdata>=2025.3",
 ]

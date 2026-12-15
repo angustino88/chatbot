@@ -34,7 +34,7 @@ FROM python:3.11.6-slim-bullseye AS runtime
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PATH="/app/.venv/bin:$PATH" \
-    APP_MODULE="app.server:app" \
+    APP_MODULE="app.main:app" \
     PORT=8080
 
 # Install tini for proper PID 1 signal handling and zombie process reaping
@@ -70,4 +70,4 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
 ENTRYPOINT ["/usr/bin/tini", "--"]
 
 # Execute the application via Uvicorn
-CMD ["sh", "-c", "uvicorn app.server:app --host 0.0.0.0 --port ${PORT}"]
+CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT}"]

@@ -1,0 +1,589 @@
+"""The LabMango booking assistant: one tool-calling agent over the LabMango API.
+
+Read tools answer from the backend. Write tools only *propose*: they run the backend's booking check
+and leave a :class:`~app.assistant.actions.PendingAction` for the user to confirm with a button.
+"""
+
+from __future__ import annotations
+
+import functools
+import logging
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic_ai import Agent, ModelRetry, RunContext
+
+from app.labmango.client import ApiError
+from app.labmango.models import Booking, BookingCheckResult
+
+from .actions import PendingAction
+from .clock import describe_time_zone, humanize_minutes
+from .deps import AssistantDeps, SessionExpired
+
+logger = logging.getLogger(__name__)
+
+KNOWLEDGE_DIR = Path(__file__).parent / "knowledge"
+MAX_AVAILABILITY_WINDOW = timedelta(days=14)
+MAX_CHOICES = 6
+
+agent: Agent[AssistantDeps, str] = Agent(
+    deps_type=AssistantDeps, output_type=str, retries=2
+)
+
+
+@agent.instructions
+def instructions(ctx: RunContext[AssistantDeps]) -> str:
+    clock = ctx.deps.clock
+    now = clock.now()
+    return f"""\
+You are the LabMango booking assistant. LabMango manages the lab's rooms, stations and benches. You help \
+{ctx.deps.user.name} find free benches, book them, and view, change or cancel their own bench bookings.
+
+Current time: {now:%A %Y-%m-%d %H:%M} in {describe_time_zone(clock.tz)}. Read every date and time the user \
+gives in this time zone. Tools take and return local times as YYYY-MM-DDTHH:MM.
+
+Domain
+- Rooms contain stations; stations contain benches. A booking reserves one bench for a period, is charged \
+to a lab project, and has a short reason.
+- A booking has a code (shown to users), a status (reserved, in progress, completed, cancelled, expired) and \
+an approval status (pending, approved, rejected). Long bookings need a lab coordinator's approval.
+
+How to work
+1. Use tools for every fact about benches, availability, bookings, projects and rules. Never invent bench \
+names, booking codes, times, availability or rules.
+2. A new booking needs bench, start, end, project and reason. Ask only for what is missing, in one short \
+question. A duration gives the end time. With no bench named, call find_available_benches and let the user \
+pick. With no project, call find_projects; if there is exactly one, use it and say so.
+3. Bookings, changes and cancellations happen only through propose_new_booking, propose_booking_change and \
+propose_cancellation. They check the request and show the user the details with a Confirm button. Nothing \
+is saved until the user presses Confirm, so never say a booking is made, changed or cancelled. After a \
+successful proposal, reply with one short sentence asking the user to check and confirm; the details are \
+shown automatically, so do not repeat them.
+4. A proposal is dropped as soon as the user answers anything other than Confirm. If they still want it, \
+propose it again.
+5. When a check reports problems, explain them plainly and offer the alternatives it returned.
+6. To change or cancel, identify the booking first with list_my_bookings or get_booking_by_code. Ask which \
+one when several match.
+7. Answer questions about booking rules with get_booking_rules and read_lab_guidelines.
+8. For requests outside lab benches, bookings and lab rules, say briefly what you can help with.
+
+Buttons: present_choices shows up to {MAX_CHOICES} buttons, and the user cannot type while they are \
+shown. Use it only for a short list of known options, and add an option such as "Something else" when the \
+user might want an answer that is not listed.
+
+Style: plain text only, no Markdown (no asterisks, headings or tables). Be brief. Use "• " for list items. \
+Write times like "Tue 16 Dec 14:00–16:00". Show booking codes, never internal ids. Answer in the user's \
+language."""
+
+
+def tool(func):
+    """Register a tool whose backend errors become a result the model can explain.
+
+    A rejected token is not recoverable inside the conversation, so it ends the turn instead.
+    """
+
+    @functools.wraps(func)
+    async def wrapper(ctx: RunContext[AssistantDeps], *args: Any, **kwargs: Any) -> Any:
+        try:
+            return await func(ctx, *args, **kwargs)
+        except ApiError as exc:
+            if exc.is_unauthorized:
+                raise SessionExpired() from exc
+            logger.info("Tool %s: LabMango refused (%s)", func.__name__, exc.code)
+            return {"error": exc.describe(), "error_code": exc.code}
+
+    return agent.tool(wrapper)
+
+
+def _parse(ctx: RunContext[AssistantDeps], value: str, name: str) -> datetime:
+    try:
+        return ctx.deps.clock.parse(value)
+    except ValueError as exc:
+        raise ModelRetry(
+            f"{name} must be a local datetime like 2026-12-16T14:00, got {value!r}"
+        ) from exc
+
+
+def _period(
+    ctx: RunContext[AssistantDeps], starts_at: str, ends_at: str
+) -> tuple[datetime, datetime]:
+    start, end = _parse(ctx, starts_at, "starts_at"), _parse(ctx, ends_at, "ends_at")
+    if end <= start:
+        raise ModelRetry("ends_at must be after starts_at")
+    return start, end
+
+
+def _booking_view(ctx: RunContext[AssistantDeps], booking: Booking) -> dict[str, Any]:
+    clock = ctx.deps.clock
+    return {
+        "booking_id": booking.id,
+        "code": booking.booking_code,
+        "bench": booking.bench.name,
+        "bench_id": booking.bench.id,
+        "when": clock.span(booking.starts_at, booking.ends_at),
+        "starts_at": clock.iso(booking.starts_at),
+        "ends_at": clock.iso(booking.ends_at),
+        "status": booking.status.label,
+        "approval": booking.approval_status.label,
+        "project": booking.project.name if booking.project else None,
+        "project_id": booking.project.id if booking.project else None,
+        "reason": booking.reason,
+        "can_change": booking.is_active,
+    }
+
+
+def _check_failure(
+    ctx: RunContext[AssistantDeps], result: BookingCheckResult
+) -> dict[str, Any]:
+    clock = ctx.deps.clock
+    return {
+        "bookable": False,
+        "problems": [p.message for p in result.problems]
+        or ["The backend refused this period."],
+        "alternatives": [
+            {
+                "bench_id": alt.bench.id,
+                "bench": alt.bench.name,
+                "when": clock.span(alt.starts_at, alt.ends_at),
+                "starts_at": clock.iso(alt.starts_at),
+                "ends_at": clock.iso(alt.ends_at),
+            }
+            for alt in result.alternatives
+        ],
+    }
+
+
+async def _bench_label(
+    ctx: RunContext[AssistantDeps], bench_id: int, start: datetime, end: datetime
+) -> str:
+    """Bench name with its room and station, read from the backend (never from the model)."""
+    try:
+        found = await ctx.deps.client.bench_availability(
+            starts_at=start,
+            ends_at=end,
+            bench_ids=[bench_id],
+            mode="any_free",
+            min_free_minutes=10,
+            limit=1,
+        )
+    except ApiError as exc:
+        if exc.is_unauthorized:
+            raise
+        found = None
+    if found and found.benches:
+        item = found.benches[0]
+        where = " / ".join(ref.name for ref in (item.room, item.station) if ref)
+        return f"{item.bench.name} ({where})" if where else item.bench.name
+    return f"bench #{bench_id}"
+
+
+async def _project_label(ctx: RunContext[AssistantDeps], project_id: int) -> str:
+    try:
+        project = await ctx.deps.client.get_project(project_id)
+    except ApiError as exc:
+        if exc.is_unauthorized:
+            raise
+        return f"project #{project_id}"
+    return f"{project.name} ({project.code})" if project.code else project.name
+
+
+def _approval_line(result: BookingCheckResult, threshold_minutes: int) -> str | None:
+    if result.approval_status and result.approval_status.value == "pending":
+        return (
+            f"• Approval: needed (longer than {humanize_minutes(threshold_minutes)}); "
+            "a lab coordinator will decide."
+        )
+    return None
+
+
+# Read tools ------------------------------------------------------------------------
+
+
+@tool
+async def get_booking_rules(ctx: RunContext[AssistantDeps]) -> dict[str, Any]:
+    """The current user's bench booking rules: minimum length, approval threshold, booking horizon and what they may do."""
+    policy = await ctx.deps.policy()
+    return {
+        "minimum_length": humanize_minutes(policy.min_duration_minutes),
+        "approval_needed_when_longer_than": humanize_minutes(
+            policy.approval_required_above_minutes
+        ),
+        "can_book_up_to_days_ahead": policy.max_horizon_days,
+        "start_grace": f"A booking may start up to {humanize_minutes(policy.start_grace_minutes)} in the past.",
+        "bench_must_have_computer": policy.is_computing_required,
+        "may_book_during_operator_downtime": policy.can_book_during_operator_downtime,
+        "may_manage_other_peoples_bookings": policy.can_manage_others_bookings,
+        "may_approve_bookings": policy.can_approve,
+        "lab_time_zone": policy.time_zone,
+        "free_slot_alerts": policy.slot_watch.is_enabled,
+    }
+
+
+@tool
+async def read_lab_guidelines(ctx: RunContext[AssistantDeps]) -> str:
+    """The lab's written guidelines (booking etiquette, shared folders). Use for policy questions the booking rules do not answer."""
+    parts = [
+        path.read_text(encoding="utf-8") for path in sorted(KNOWLEDGE_DIR.glob("*.md"))
+    ]
+    return "\n\n".join(parts) or "No guidelines are published."
+
+
+@tool
+async def find_projects(
+    ctx: RunContext[AssistantDeps], search: str | None = None
+) -> dict[str, Any]:
+    """Lab projects active today that a booking can be charged to.
+
+    Args:
+        search: Part of the project name or code; leave empty to list all.
+    """
+    await ctx.deps.status("Looking up projects…")
+    try:
+        options = await ctx.deps.client.project_options(
+            q=search, active_on=ctx.deps.clock.today()
+        )
+    except ApiError as exc:
+        if exc.code == "too_many_results":
+            return {
+                "error": "Too many projects to list. Ask the user for part of the project name."
+            }
+        raise
+    projects = [
+        {"project_id": o.id, "name": o.name, "code": o.sku} for o in options[:15]
+    ]
+    return {"projects": projects, "more_not_shown": len(options) > 15}
+
+
+@tool
+async def find_available_benches(
+    ctx: RunContext[AssistantDeps],
+    starts_at: str,
+    ends_at: str,
+    bench_name: str | None = None,
+    needs_computer: bool | None = None,
+    partly_free_ok: bool = False,
+) -> dict[str, Any]:
+    """Benches free in a period (at most 14 days), with their free and busy times. Also answers "is bench X free at ...".
+
+    Args:
+        starts_at: Period start, local time (YYYY-MM-DDTHH:MM).
+        ends_at: Period end, local time.
+        bench_name: Only benches whose name or SKU contains this text.
+        needs_computer: True for benches with a computer, False for benches without one.
+        partly_free_ok: Also list benches that are free for only part of the period.
+    """
+    start, end = _period(ctx, starts_at, ends_at)
+    if end - start > MAX_AVAILABILITY_WINDOW:
+        raise ModelRetry("The period can be at most 14 days long.")
+    await ctx.deps.status("Searching for free benches…")
+    min_free = None
+    if partly_free_ok:
+        min_free = max(10, (await ctx.deps.policy()).min_duration_minutes)
+    result = await ctx.deps.client.bench_availability(
+        starts_at=start,
+        ends_at=end,
+        q=bench_name,
+        has_computing=needs_computer,
+        mode="any_free" if partly_free_ok else "fully_free",
+        min_free_minutes=min_free,
+    )
+    clock = ctx.deps.clock
+    benches = [
+        {
+            "bench_id": item.bench.id,
+            "bench": item.bench.name,
+            "room": item.room.name if item.room else None,
+            "station": item.station.name if item.station else None,
+            "type": item.type.name if item.type else None,
+            "has_computer": item.has_computing,
+            "free_whole_period": item.is_fully_free,
+            "favorite": item.is_favorite,
+            "free": [clock.span(p.starts_at, p.ends_at) for p in item.free_periods],
+            "busy": [
+                f"{clock.span(p.starts_at, p.ends_at)} ({p.reason.label})"
+                for p in item.busy_periods
+            ],
+            "next_free_at": clock.iso(item.next_free_at) if item.next_free_at else None,
+        }
+        for item in result.benches
+    ]
+    answer: dict[str, Any] = {
+        "period": clock.span(start, end),
+        "benches": benches,
+        "more_benches_match": result.is_truncated,
+    }
+    if not benches:
+        answer["note"] = (
+            "No bench matched. Try partly_free_ok=true, another time, or a different bench name."
+            if not partly_free_ok
+            else "No bench has free time in this period."
+        )
+    return answer
+
+
+@tool
+async def list_my_bookings(
+    ctx: RunContext[AssistantDeps],
+    period: Literal["upcoming", "past"] = "upcoming",
+    search: str | None = None,
+) -> dict[str, Any]:
+    """The user's own bench bookings: upcoming (including ones in progress) or past.
+
+    Args:
+        period: "upcoming" for current and future bookings, "past" for the most recent finished ones.
+        search: Optional text to match (bench name, booking code, reason).
+    """
+    await ctx.deps.status("Loading your bookings…")
+    now = ctx.deps.clock.now()
+    client = ctx.deps.client
+    if period == "upcoming":
+        page = await client.list_my_bookings(
+            starts_at_after=now, q=search, ordering="starts_at", page_size=50
+        )
+        items = [b for b in page.items if b.is_active and b.ends_at > now]
+    else:
+        page = await client.list_my_bookings(
+            starts_at_before=now, q=search, ordering="-starts_at", page_size=10
+        )
+        items = page.items
+    return {
+        "bookings": [_booking_view(ctx, b) for b in items[:20]],
+        "total": len(items),
+    }
+
+
+@tool
+async def get_booking_by_code(
+    ctx: RunContext[AssistantDeps], booking_code: str
+) -> dict[str, Any]:
+    """One booking by its booking code.
+
+    Args:
+        booking_code: The code exactly as the user gave it.
+    """
+    booking = await ctx.deps.client.get_booking_by_code(booking_code.strip())
+    return _booking_view(ctx, booking)
+
+
+@tool
+async def lab_overview(ctx: RunContext[AssistantDeps]) -> dict[str, Any]:
+    """How busy the lab is right now: bench counts, active bookings, utilisation and activity breakdown."""
+    await ctx.deps.status("Checking the lab dashboard…")
+    summary = await ctx.deps.client.dashboard_summary()
+    return {
+        "total_benches": summary.total_benches,
+        "active_bookings": summary.active_bookings_count,
+        "utilisation_percent": round(summary.utilization_rate, 1),
+        "activity": summary.activity_distribution,
+        "condition": summary.condition_distribution,
+        "your_favorite_benches": summary.favorited_benches_count,
+    }
+
+
+@tool
+async def present_choices(ctx: RunContext[AssistantDeps], options: list[str]) -> str:
+    """Show answer buttons under your reply. The user must pick one; they cannot type while buttons are shown.
+
+    Args:
+        options: Two to six short labels, each under 60 characters.
+    """
+    cleaned: list[str] = []
+    for option in options:
+        label = " ".join(str(option).split())[:60]
+        if label and label not in cleaned:
+            cleaned.append(label)
+    if len(cleaned) < 2:
+        raise ModelRetry("Give at least two different options.")
+    ctx.deps.choices = cleaned[:MAX_CHOICES]
+    return "The buttons will be shown under your reply."
+
+
+# Proposal tools (writes happen only after the user confirms) ------------------------
+
+
+@tool
+async def propose_new_booking(
+    ctx: RunContext[AssistantDeps],
+    bench_id: int,
+    starts_at: str,
+    ends_at: str,
+    project_id: int,
+    reason: str,
+) -> dict[str, Any]:
+    """Check a new booking and ask the user to confirm it. Nothing is booked until they press Confirm.
+
+    Args:
+        bench_id: The bench's id from find_available_benches or a check's alternatives.
+        starts_at: Start, local time (YYYY-MM-DDTHH:MM).
+        ends_at: End, local time.
+        project_id: The project's id from find_projects.
+        reason: What the user will do, in their words.
+    """
+    ctx.deps.pending = None
+    start, end = _period(ctx, starts_at, ends_at)
+    if not reason.strip():
+        return {"error": "A reason is required. Ask the user what the booking is for."}
+    await ctx.deps.status("Checking the booking…")
+    check = await ctx.deps.client.check_booking(
+        bench_id=bench_id, starts_at=start, ends_at=end, project_id=project_id
+    )
+    result = check.results[0]
+    if not result.is_bookable:
+        return _check_failure(ctx, result)
+
+    policy = await ctx.deps.policy()
+    lines = [
+        "Please confirm this booking:",
+        f"• Bench: {await _bench_label(ctx, bench_id, start, end)}",
+        f"• When: {ctx.deps.clock.span(start, end)}",
+        f"• Project: {await _project_label(ctx, project_id)}",
+        f"• Reason: {reason.strip()}",
+    ]
+    if line := _approval_line(result, policy.approval_required_above_minutes):
+        lines.append(line)
+    ctx.deps.pending = PendingAction(
+        kind="create",
+        summary="\n".join(lines),
+        payload={
+            "bench_id": bench_id,
+            "starts_at": start.isoformat(),
+            "ends_at": end.isoformat(),
+            "project_id": project_id,
+            "reason": reason.strip(),
+        },
+    )
+    return {"status": "waiting_for_user_confirmation"}
+
+
+@tool
+async def propose_booking_change(
+    ctx: RunContext[AssistantDeps],
+    booking_id: int,
+    new_starts_at: str | None = None,
+    new_ends_at: str | None = None,
+    new_bench_id: int | None = None,
+    new_project_id: int | None = None,
+    new_reason: str | None = None,
+) -> dict[str, Any]:
+    """Check a change to one of the user's bookings and ask them to confirm it. Give only what changes; when moving a booking, give both the new start and the new end.
+
+    Args:
+        booking_id: The booking's id from list_my_bookings or get_booking_by_code.
+        new_starts_at: New start, local time.
+        new_ends_at: New end, local time.
+        new_bench_id: New bench id.
+        new_project_id: New project id.
+        new_reason: New reason.
+    """
+    ctx.deps.pending = None
+    clock = ctx.deps.clock
+    booking = await ctx.deps.client.get_booking(booking_id)
+    if not booking.is_active:
+        return {
+            "error": f"Booking {booking.booking_code} is {booking.status.label.lower()} and can no longer be changed."
+        }
+
+    start = (
+        _parse(ctx, new_starts_at, "new_starts_at")
+        if new_starts_at
+        else booking.starts_at
+    )
+    end = _parse(ctx, new_ends_at, "new_ends_at") if new_ends_at else booking.ends_at
+    if end <= start:
+        raise ModelRetry("The new end must be after the new start.")
+    changes: dict[str, Any] = {}
+    if start != booking.starts_at:
+        changes["starts_at"] = start.isoformat()
+    if end != booking.ends_at:
+        changes["ends_at"] = end.isoformat()
+    if new_bench_id is not None and new_bench_id != booking.bench.id:
+        changes["bench_id"] = new_bench_id
+    if new_project_id is not None and (
+        booking.project is None or new_project_id != booking.project.id
+    ):
+        changes["project_id"] = new_project_id
+    if (
+        new_reason is not None
+        and new_reason.strip()
+        and new_reason.strip() != booking.reason
+    ):
+        changes["reason"] = new_reason.strip()
+    if not changes:
+        return {"error": "Nothing would change. Ask the user what they want to change."}
+
+    await ctx.deps.status("Checking the change…")
+    check = await ctx.deps.client.check_booking(
+        booking_id=booking.id,
+        bench_id=changes.get("bench_id"),
+        starts_at=start if ("starts_at" in changes or "ends_at" in changes) else None,
+        ends_at=end if ("starts_at" in changes or "ends_at" in changes) else None,
+        project_id=changes.get("project_id"),
+    )
+    result = check.results[0]
+    if not result.is_bookable:
+        return _check_failure(ctx, result)
+
+    lines = [f"Please confirm this change to booking {booking.booking_code}:"]
+    if "bench_id" in changes:
+        lines.append(
+            f"• Bench: {booking.bench.name} → {await _bench_label(ctx, changes['bench_id'], start, end)}"
+        )
+    else:
+        lines.append(f"• Bench: {booking.bench.name}")
+    old_span, new_span = (
+        clock.span(booking.starts_at, booking.ends_at),
+        clock.span(start, end),
+    )
+    lines.append(
+        f"• When: {old_span} → {new_span}"
+        if old_span != new_span
+        else f"• When: {new_span}"
+    )
+    if "project_id" in changes:
+        old = booking.project.name if booking.project else "none"
+        lines.append(
+            f"• Project: {old} → {await _project_label(ctx, changes['project_id'])}"
+        )
+    if "reason" in changes:
+        lines.append(f"• Reason: {changes['reason']}")
+    if line := _approval_line(
+        result, (await ctx.deps.policy()).approval_required_above_minutes
+    ):
+        lines.append(line)
+    ctx.deps.pending = PendingAction(
+        kind="update", summary="\n".join(lines), booking_id=booking.id, payload=changes
+    )
+    return {"status": "waiting_for_user_confirmation"}
+
+
+@tool
+async def propose_cancellation(
+    ctx: RunContext[AssistantDeps], booking_id: int, reason: str | None = None
+) -> dict[str, Any]:
+    """Ask the user to confirm cancelling one of their bookings. Nothing is cancelled until they press Confirm.
+
+    Args:
+        booking_id: The booking's id from list_my_bookings or get_booking_by_code.
+        reason: Optional reason the user gave.
+    """
+    ctx.deps.pending = None
+    booking = await ctx.deps.client.get_booking(booking_id)
+    if not booking.is_active:
+        return {
+            "error": f"Booking {booking.booking_code} is {booking.status.label.lower()} and cannot be cancelled."
+        }
+    lines = [
+        f"Please confirm cancelling booking {booking.booking_code}:",
+        f"• Bench: {booking.bench.name}",
+        f"• When: {ctx.deps.clock.span(booking.starts_at, booking.ends_at)}",
+    ]
+    if reason and reason.strip():
+        lines.append(f"• Reason: {reason.strip()}")
+    ctx.deps.pending = PendingAction(
+        kind="cancel",
+        summary="\n".join(lines),
+        booking_id=booking.id,
+        payload={"reason": reason.strip()} if reason and reason.strip() else {},
+    )
+    return {"status": "waiting_for_user_confirmation"}

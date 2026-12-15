@@ -38,7 +38,10 @@ class Settings(BaseSettings):
         default=None,
         description="API base URL. Required for openai; optional for anthropic (defaults to the Anthropic API)",
     )
-    LLM_API_KEY: SecretStr = Field(min_length=1)
+    LLM_API_KEY: SecretStr | None = Field(
+        default=None,
+        description="Provider or gateway API key. Optional when the gateway uses OAuth (LLM_OAUTH_TOKEN_URL) alone",
+    )
     MODEL_NAME: str = Field(min_length=1, description="e.g. claude-haiku-5-5")
     PROXY_URL: str | None = Field(
         default=None, description="Optional HTTP proxy for LLM calls"
@@ -69,6 +72,33 @@ class Settings(BaseSettings):
     LLM_CA_BUNDLE: str | None = Field(
         default=None,
         description="CA bundle path for a gateway with a private (company) CA",
+    )
+    # Mutual TLS: a client certificate the gateway checks
+    LLM_CLIENT_CERT: str | None = Field(
+        default=None,
+        description="Client certificate (PEM) for a gateway that requires mutual TLS",
+    )
+    LLM_CLIENT_KEY: str | None = Field(
+        default=None,
+        description="Private key (PEM) of LLM_CLIENT_CERT, when it is not in the same file",
+    )
+    LLM_CLIENT_KEY_PASSWORD: SecretStr | None = None
+    # OAuth 2.0 client credentials: a short-lived token sent as Authorization: Bearer
+    LLM_OAUTH_TOKEN_URL: str | None = Field(
+        default=None, description="Token endpoint; turns on OAuth for LLM requests"
+    )
+    LLM_OAUTH_CLIENT_ID: str | None = None
+    LLM_OAUTH_CLIENT_SECRET: SecretStr | None = None
+    LLM_OAUTH_SCOPE: str | None = Field(
+        default=None, description="e.g. api://llm-gateway/.default"
+    )
+    LLM_OAUTH_AUDIENCE: str | None = Field(
+        default=None,
+        description="Sent as audience, for identity providers that need it",
+    )
+    LLM_OAUTH_CLIENT_AUTH: Literal["body", "basic"] = Field(
+        default="body",
+        description="How the client authenticates at the token endpoint: form fields or HTTP Basic",
     )
     LLM_MAX_OUTPUT_TOKENS: int = Field(
         default=4096,
@@ -133,7 +163,7 @@ class Settings(BaseSettings):
     HEARTBEAT_INTERVAL_SECONDS: float = Field(default=15.0, ge=1)
     HEARTBEAT_TIMEOUT_SECONDS: float = Field(default=20.0, ge=1)
 
-    @field_validator("LABMANGO_API_URL", "LLM_BASE_URL")
+    @field_validator("LABMANGO_API_URL", "LLM_BASE_URL", "LLM_OAUTH_TOKEN_URL")
     @classmethod
     def _http_url(cls, value: str | None) -> str | None:
         if value is None:
@@ -143,7 +173,7 @@ class Settings(BaseSettings):
         return value.rstrip("/")
 
     @model_validator(mode="after")
-    def _openai_needs_base_url(self) -> "Settings":
+    def _llm_access_is_consistent(self) -> "Settings":
         if self.LLM_PROVIDER == "openai" and not self.LLM_BASE_URL:
             raise ValueError("LLM_BASE_URL is required when LLM_PROVIDER=openai")
         key_headers = {"authorization", "x-api-key", "api-key"}
@@ -153,13 +183,31 @@ class Settings(BaseSettings):
             raise ValueError(
                 "Put the key in LLM_API_KEY (and LLM_AUTH_HEADER), not in LLM_EXTRA_HEADERS"
             )
+        if self.llm_oauth:
+            if not (self.LLM_OAUTH_CLIENT_ID and self.LLM_OAUTH_CLIENT_SECRET):
+                raise ValueError(
+                    "LLM_OAUTH_TOKEN_URL needs LLM_OAUTH_CLIENT_ID and LLM_OAUTH_CLIENT_SECRET"
+                )
+            # The token takes Authorization; a key alongside it needs a header of its own.
+            if self.LLM_API_KEY and (
+                not self.LLM_AUTH_HEADER
+                or self.LLM_AUTH_HEADER.lower() == "authorization"
+            ):
+                raise ValueError(
+                    "With OAuth, an LLM_API_KEY needs LLM_AUTH_HEADER other than Authorization "
+                    "(e.g. Ocp-Apim-Subscription-Key)"
+                )
+        elif not self.LLM_API_KEY:
+            raise ValueError(
+                "LLM_API_KEY is required (or configure LLM_OAUTH_TOKEN_URL)"
+            )
+        if self.LLM_CLIENT_KEY and not self.LLM_CLIENT_CERT:
+            raise ValueError("LLM_CLIENT_KEY needs LLM_CLIENT_CERT")
         return self
 
     @property
-    def llm_verify(self) -> bool | str:
-        if self.LLM_CA_BUNDLE:
-            return self.LLM_CA_BUNDLE
-        return self.LLM_TLS_VERIFY
+    def llm_oauth(self) -> bool:
+        return bool(self.LLM_OAUTH_TOKEN_URL)
 
     @property
     def labmango_verify(self) -> bool | str:

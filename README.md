@@ -54,14 +54,23 @@ Then describe what the gateway expects:
 | `LLM_EXTRA_QUERY` | JSON object of query parameters added to every request | `{"api-version": "2024-10-21"}` |
 | `LLM_CA_BUNDLE` | CA bundle for a gateway signed by a company CA (or `LLM_TLS_VERIFY=false`, for testing only) | `/etc/ssl/certs/company-ca.pem` |
 | `PROXY_URL` | HTTP proxy between the chatbot and the gateway | `http://proxy.corp:3128` |
+| `LLM_CLIENT_CERT`, `LLM_CLIENT_KEY`, `LLM_CLIENT_KEY_PASSWORD` | Client certificate and key (PEM) for a gateway that requires mutual TLS | `/etc/llm/chatbot.pem` |
+| `LLM_OAUTH_TOKEN_URL`, `LLM_OAUTH_CLIENT_ID`, `LLM_OAUTH_CLIENT_SECRET` | OAuth 2.0 client credentials: the chatbot fetches a token and sends it as `Authorization: Bearer` | `https://login.microsoftonline.com/<tenant>/oauth2/v2.0/token` |
+| `LLM_OAUTH_SCOPE`, `LLM_OAUTH_AUDIENCE` | What the token is for, as the identity provider expects it | `api://llm-gateway/.default` |
+| `LLM_OAUTH_CLIENT_AUTH` | `body` (default) sends the client id and secret as form fields, `basic` as HTTP Basic | `basic` |
 
 Azure OpenAI, for example: `LLM_PROVIDER=openai`,
 `LLM_BASE_URL=https://<resource>.openai.azure.com/openai/deployments/<deployment>`, `LLM_AUTH_HEADER=api-key`,
 `LLM_EXTRA_QUERY={"api-version": "2024-10-21"}`.
 
+With OAuth, `LLM_API_KEY` is optional. When the gateway wants both (an Azure API Management subscription key
+next to the token, for example), set `LLM_API_KEY` with `LLM_AUTH_HEADER=Ocp-Apim-Subscription-Key`. The
+token is reused until 60 seconds before it expires; if the gateway still answers 401, the chatbot fetches a
+new token and retries that request once. A failing token endpoint ends the turn with the usual apology and is
+logged with its status and OAuth error code, never the secret.
+
 The gateway must pass tool calls through and return token usage in its responses, or the usage report and
-the token limits see zero. Not covered: gateways that need a short-lived token fetched first (OAuth client
-credentials) or a client certificate (mutual TLS).
+the token limits see zero.
 
 ## Token usage and budget
 

@@ -352,3 +352,41 @@ class EquipmentStatusSummary(_Model):
     total_count: int
     unknown_status_count: int = 0
     statuses: list[StatusCount] = Field(default_factory=list)
+
+
+# Bench setup candidates (lab operators) ---------------------------------------------
+
+
+class CandidateRestingPlace(_Model):
+    station: NamedRef | None = None
+    room: NamedRef | None = None
+    location_note: str = ""
+
+
+class CandidateWarning(_Model):
+    code: str
+    message: str
+
+
+class BenchEquipmentCandidate(_Model):
+    """A unit the backend would assign to the bench now (``GET /labs/benches/{id}/equipment-candidates``)."""
+
+    id: int
+    sku: str = ""
+    name: str = ""
+    category: NamedRef | None = None
+    kind: NamedRef | None = None
+    type: NamedRef | None = None
+    manufacturer: NamedRef | None = None
+    product_model: NamedRef | None = None
+    serial_number: str = ""
+    display_status: Choice | None = None
+    proximity: Choice
+    resting_place: CandidateRestingPlace | None = None
+    reservation_starts_at: datetime | None = None
+    warnings: list[CandidateWarning] = Field(default_factory=list)
+
+
+class BenchEquipmentCandidatePage(_Model):
+    items: list[BenchEquipmentCandidate]
+    count: int

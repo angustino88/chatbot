@@ -16,6 +16,8 @@ import httpx
 
 from .models import (
     AvailabilityResult,
+    BenchEquipmentCandidate,
+    BenchEquipmentCandidatePage,
     Booking,
     BookingCheck,
     BookingPage,
@@ -489,3 +491,34 @@ class LabMangoClient:
                 "GET", "/labs/equipment/status-summary", params={"category": category}
             )
         )
+
+    async def bench_equipment_candidates(
+        self,
+        bench_id: int,
+        *,
+        readiness: Literal["ready", "all"] = "ready",
+        near: Literal["station", "room"] | None = None,
+        q: str | None = None,
+        category: list[int] | None = None,
+        page_size: int = 15,
+    ) -> BenchEquipmentCandidatePage:
+        """Units that can be set up on the bench now, closest first. The backend applies the
+        assignment rules; see ``core/labs/features/equipment/docs/bench-equipment-candidates.md``."""
+        body = await self._request(
+            "GET",
+            f"/labs/benches/{bench_id}/equipment-candidates",
+            params=self._equipment_filters(
+                {
+                    "readiness": readiness,
+                    "near": near,
+                    "q": q,
+                    "category": category,
+                    "page_size": page_size,
+                }
+            ),
+        )
+        items = [
+            BenchEquipmentCandidate.model_validate(i) for i in body.get("data") or []
+        ]
+        count = (body.get("meta") or {}).get("pagination", {}).get("count", len(items))
+        return BenchEquipmentCandidatePage(items=items, count=count)

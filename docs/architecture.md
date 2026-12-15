@@ -37,6 +37,7 @@ browser widget ──WebSocket──▶ transport/websocket.py   auth, heartbeat
 | One bench with its equipment, licenses, samples and upcoming bookings | `GET /labs/dashboard/benches/{id}` |
 | Rooms (cached per connection) | `GET /labs/dashboard/rooms` |
 | Equipment units with properties, location, loan and calibration (lab operators) | `GET /labs/equipment` (filters: `q`, `category`, `status`, `condition`, `lifecycle_state`, `on_loan`, `loan_overdue`, `assigned`) |
+| Equipment that can be set up on a bench, closest first, with warnings (lab operators) | `GET /labs/benches/{id}/equipment-candidates` (filters: `readiness`, `near`, `q`, `category`) |
 | Equipment counts per category, kind, type, manufacturer, product model, department or group (lab operators) | `GET /labs/equipment/facets?dimension=` |
 
 The chatbot has no rules of its own about overlaps, durations, approval or downtime. It asks the backend
@@ -110,3 +111,13 @@ lets only one turn run per session at a time, for example when a duplicated brow
 ## Backend TLS
 
 The backend's TLS certificate is verified. Use `LABMANGO_CA_BUNDLE` for a private certificate authority.
+
+## Bench setup
+
+`equipment_for_bench_setup` answers "what can I put on this bench?". It finds the bench by name on the
+dashboard, then calls `GET /labs/benches/{id}/equipment-candidates`. That endpoint applies the same rules
+as an assignment (in service, placeable on a bench, not on loan, not on another bench). It sorts by how
+close each unit rests to the bench and attaches warnings, so the model only relays at most 15 rows and the
+total. With `include_with_problems`, broken, in-maintenance, calibration-overdue and reserved units are
+listed too. The bot does not assign equipment. The backend design is in LabMango's
+`core/labs/features/equipment/docs/bench-equipment-candidates.md`.

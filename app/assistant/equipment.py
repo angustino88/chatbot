@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from app.labmango.models import Equipment, EquipmentPlacement
+from app.labmango.models import BenchEquipmentCandidate, Equipment, EquipmentPlacement
 
 from .clock import Clock
 
@@ -131,4 +131,40 @@ def equipment_view(item: Equipment, clock: Clock) -> dict[str, Any]:
             "ip_address": item.computing.ip_address,
             "os": item.computing.os_name or None,
         }
+    return view
+
+
+PROXIMITY_TEXT = {
+    "same_station": "at this bench's station",
+    "same_room": "in this bench's room",
+    "elsewhere": "elsewhere",
+    "unknown": "no recorded place",
+}
+
+
+def candidate_view(item: BenchEquipmentCandidate, clock: Clock) -> dict[str, Any]:
+    place = item.resting_place
+    where_parts: list[str] = []
+    if place is not None:
+        if place.station:
+            where_parts.append(f"station {place.station.name}")
+        if place.room:
+            where_parts.append(f"room {place.room.name}")
+        if place.location_note:
+            where_parts.append(place.location_note)
+    view: dict[str, Any] = {
+        "equipment_id": item.id,
+        "name": item.name or item.sku,
+        "sku": item.sku or None,
+        "kind": item.kind.name if item.kind else None,
+        "product_model": item.product_model.name if item.product_model else None,
+        "manufacturer": item.manufacturer.name if item.manufacturer else None,
+        "serial_number": item.serial_number or None,
+        "nearness": PROXIMITY_TEXT.get(item.proximity.value, item.proximity.label),
+        "now_at": ", ".join(where_parts) or None,
+    }
+    if item.warnings:
+        view["warnings"] = [w.message for w in item.warnings]
+    if item.reservation_starts_at:
+        view["reserved_from"] = clock.moment(item.reservation_starts_at)
     return view

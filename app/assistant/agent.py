@@ -92,6 +92,10 @@ find_equipment to find units with their properties and location, and count_equip
 breakdowns. Put model numbers, manufacturer, kind, serial numbers and names in search. These tools are for \
 lab coordinators and administrators; if the backend refuses, say the user's role cannot read the equipment \
 inventory. Always state the total, and say when only part of a list is shown.
+   To set up a bench ("what can I put on RF Bench 7?", "is there a free scope for bench 3?"), use \
+equipment_for_bench_setup. The backend already applies the assignment rules and sorts by nearness; relay \
+its result, mention warnings, and do not filter it yourself. You cannot assign equipment; the user does \
+that in LabMango.
 10. For requests outside lab benches, equipment, their status, bookings and lab rules, say briefly what you \
 can help with.
 
@@ -738,6 +742,74 @@ async def count_equipment(
     if len(breakdown) > MAX_BREAKDOWN_ROWS:
         answer["note"] = (
             f"The {MAX_BREAKDOWN_ROWS} largest of {len(breakdown)} groups are shown."
+        )
+    return answer
+
+
+@tool
+async def equipment_for_bench_setup(
+    ctx: RunContext[AssistantDeps],
+    bench: str,
+    search: str | None = None,
+    category: str | None = None,
+    near: Literal["station", "room"] | None = None,
+    include_with_problems: bool = False,
+) -> dict[str, Any]:
+    """Equipment that can be set up on a bench right now, closest first: in service, placeable on a bench, not on loan and not on another bench. Problem units (broken, maintenance, calibration overdue, reserved) only with include_with_problems, each with warnings.
+
+    Args:
+        bench: The bench's name or SKU as the user gave it.
+        search: Text in the unit's name, SKU, serial, kind, manufacturer or product model, e.g. "oscilloscope".
+        category: Equipment category name.
+        near: "station" for units at the bench's station, "room" for units in its room.
+        include_with_problems: Also list units with a soft problem, with warnings.
+    """
+    page = await ctx.deps.client.dashboard_benches(q=bench.strip(), page_size=5)
+    exact = [
+        b
+        for b in page.items
+        if bench.strip().casefold() in {b.name.casefold(), b.sku.casefold()}
+    ]
+    benches = exact or page.items
+    if not benches:
+        return {"error": f"No bench matches {bench!r}. Ask for the bench name."}
+    if len(benches) > 1:
+        return {
+            "error": "Several benches match. Ask the user which one.",
+            "benches": [b.name for b in benches],
+        }
+    target = benches[0]
+    categories: list[int] | None = None
+    if category and category.strip():
+        found = await _category_id(ctx, category)
+        if isinstance(found, dict):
+            return found
+        categories = [found]
+    await ctx.deps.status("Finding equipment for the bench…")
+    result = await ctx.deps.client.bench_equipment_candidates(
+        target.id,
+        readiness="all" if include_with_problems else "ready",
+        near=near,
+        q=search.strip() if search and search.strip() else None,
+        category=categories,
+        page_size=MAX_EQUIPMENT_LIST,
+    )
+    answer: dict[str, Any] = {
+        "bench": target.name,
+        "bench_location": resources.where(target),
+        "total": result.count,
+        "equipment": [eq.candidate_view(item, ctx.deps.clock) for item in result.items],
+    }
+    if result.count > len(result.items):
+        answer["note"] = (
+            f"The {len(result.items)} closest of {result.count} are listed. Narrow with search, "
+            "category or near."
+        )
+    elif not result.items:
+        answer["note"] = "Nothing can be set up with these filters." + (
+            ""
+            if include_with_problems
+            else " Units with problems were left out; include_with_problems lists them."
         )
     return answer
 

@@ -261,3 +261,158 @@ async def test_not_an_operator(make_conversation, api):
     [reply] = await make_conversation(script).handle("how many units?", no_status)
     assert reply["text"] == "Your role cannot read the inventory."
     assert script.tool_returns()[0]["error_code"] == "permission_denied"
+
+
+def candidate(
+    *,
+    id: int = 401,
+    name: str = "Scope 1",
+    proximity: str = "same_station",
+    place: dict[str, Any] | None = None,
+    warnings: list[dict[str, str]] | None = None,
+    reserved: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "id": id,
+        "uid": "00000000-0000-0000-0000-000000000401",
+        "sku": f"EQ-{id}",
+        "name": name,
+        "category": {"id": 2, "name": "Instruments"},
+        "kind": {"id": 6, "name": "Oscilloscope"},
+        "type": None,
+        "manufacturer": {"id": 9, "name": "Keysight"},
+        "product_model": {"id": 12, "name": "DSOX1204G"},
+        "serial_number": "CN0001",
+        "display_status": choice("available"),
+        "proximity": choice(proximity),
+        "resting_place": place,
+        "reservation_starts_at": reserved,
+        "warnings": warnings or [],
+    }
+
+
+def dashboard_page(*names: str) -> dict[str, Any]:
+    return {
+        "data": [
+            {
+                "id": 7 + index,
+                "sku": f"BN-{index}",
+                "name": name,
+                "lifecycle_status": choice("in_service"),
+                "condition": choice("operational"),
+                "location": {
+                    "station": {"id": 2, "name": "Station A"},
+                    "room": {"id": 1, "name": "Room 101"},
+                    "building": None,
+                    "slot_label": None,
+                },
+                "current_booking": None,
+                "computing": None,
+            }
+            for index, name in enumerate(names)
+        ],
+        "meta": {"pagination": {"count": len(names)}},
+    }
+
+
+async def test_bench_setup_uses_backend_rules_and_relays_rows(make_conversation, api):
+    api.get("/labs/dashboard").respond(json=dashboard_page("RF Bench 7"))
+    route = api.get("/labs/benches/7/equipment-candidates").respond(
+        json=page(
+            candidate(
+                place={
+                    "station": {"id": 2, "name": "Station A"},
+                    "room": {"id": 1, "name": "Room 101"},
+                    "location_note": "",
+                }
+            ),
+            candidate(id=402, name="Scope 2", proximity="unknown"),
+            count=9,
+        )
+    )
+    script = Script(
+        (
+            "tool",
+            (
+                "equipment_for_bench_setup",
+                {"bench": "RF Bench 7", "search": "oscilloscope", "near": "room"},
+            ),
+        ),
+        ("text", "Two scopes nearby."),
+    )
+    await make_conversation(script).handle(
+        "which scopes can I set up on RF Bench 7?", no_status
+    )
+
+    params = route.calls.last.request.url.params
+    assert params["readiness"] == "ready"
+    assert params["near"] == "room"
+    assert params["q"] == "oscilloscope"
+    assert params["page_size"] == "15"
+    result = script.tool_returns()[0]
+    assert result["bench"] == "RF Bench 7"
+    assert result["bench_location"] == "Room 101 / Station A"
+    assert result["total"] == 9
+    assert "2 closest of 9" in result["note"]
+    first, second = result["equipment"]
+    assert first["nearness"] == "at this bench's station"
+    assert first["now_at"] == "station Station A, room Room 101"
+    assert first["product_model"] == "DSOX1204G"
+    assert "warnings" not in first
+    assert second["nearness"] == "no recorded place" and second["now_at"] is None
+
+
+async def test_bench_setup_with_problems_shows_warnings(make_conversation, api):
+    api.get("/labs/dashboard").respond(json=dashboard_page("RF Bench 7"))
+    route = api.get("/labs/benches/7/equipment-candidates").respond(
+        json=page(
+            candidate(
+                warnings=[
+                    {
+                        "code": "reserved",
+                        "message": "The unit is reserved from 2030-01-05T09:00.",
+                    }
+                ],
+                reserved=utc("2030-01-05T09:00"),
+            )
+        )
+    )
+    script = Script(
+        (
+            "tool",
+            (
+                "equipment_for_bench_setup",
+                {"bench": "rf bench 7", "include_with_problems": True},
+            ),
+        ),
+        ("text", "One, but it is reserved."),
+    )
+    await make_conversation(script).handle("anything at all for RF Bench 7?", no_status)
+    assert route.calls.last.request.url.params["readiness"] == "all"
+    [row] = script.tool_returns()[0]["equipment"]
+    assert row["warnings"] == ["The unit is reserved from 2030-01-05T09:00."]
+    assert row["reserved_from"] == "Sat 5 Jan 2030 09:00"
+
+
+async def test_bench_setup_asks_when_bench_is_ambiguous(make_conversation, api):
+    api.get("/labs/dashboard").respond(json=dashboard_page("RF Bench 7", "RF Bench 70"))
+    route = api.get("/labs/benches/7/equipment-candidates").respond(json=page())
+    script = Script(
+        ("tool", ("equipment_for_bench_setup", {"bench": "RF Bench"})),
+        ("text", "Which bench?"),
+    )
+    await make_conversation(script).handle("set up RF Bench", no_status)
+    assert script.tool_returns()[0]["benches"] == ["RF Bench 7", "RF Bench 70"]
+    assert not route.called
+
+
+async def test_bench_setup_exact_name_wins_over_partial(make_conversation, api):
+    api.get("/labs/dashboard").respond(json=dashboard_page("RF Bench 70", "RF Bench 7"))
+    route = api.get("/labs/benches/8/equipment-candidates").respond(json=page())
+    script = Script(
+        ("tool", ("equipment_for_bench_setup", {"bench": "RF Bench 7"})),
+        ("text", "Nothing."),
+    )
+    await make_conversation(script).handle("set up RF Bench 7", no_status)
+    assert route.called
+    assert "include_with_problems" in script.tool_returns()[0]["note"]

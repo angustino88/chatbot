@@ -390,3 +390,47 @@ class BenchEquipmentCandidate(_Model):
 class BenchEquipmentCandidatePage(_Model):
     items: list[BenchEquipmentCandidate]
     count: int
+
+
+# Bench setup templates (lab operators) ----------------------------------------------
+
+
+class SetupTemplateItem(_Model):
+    id: int
+    label: str = ""
+    quantity: int
+    is_optional: bool = False
+    criteria: str = ""
+
+
+class SetupTemplate(_Model):
+    id: int
+    name: str
+    description: str = ""
+    bench_type: NamedRef | None = None
+    is_active: bool = True
+    items: list[SetupTemplateItem] = Field(default_factory=list)
+
+
+class SetupUnit(_Model):
+    id: int
+    sku: str = ""
+    name: str = ""
+
+
+class SetupLineCheck(_Model):
+    item: SetupTemplateItem
+    status: str
+    missing: int
+    on_bench: list[SetupUnit] = Field(default_factory=list)
+    ready: list[BenchEquipmentCandidate] = Field(default_factory=list)
+    ready_count: int = 0
+    with_problems: list[BenchEquipmentCandidate] = Field(default_factory=list)
+    with_problems_count: int = 0
+
+
+class SetupCheck(_Model):
+    template: NamedRef
+    bench: NamedRef | None = None
+    is_ready: bool
+    lines: list[SetupLineCheck]

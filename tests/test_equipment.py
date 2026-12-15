@@ -416,3 +416,160 @@ async def test_bench_setup_exact_name_wins_over_partial(make_conversation, api):
     await make_conversation(script).handle("set up RF Bench 7", no_status)
     assert route.called
     assert "include_with_problems" in script.tool_returns()[0]["note"]
+
+
+def template_json(id: int = 5, name: str = "RF conducted test") -> dict[str, Any]:
+    return {
+        "id": id,
+        "name": name,
+        "description": "Scope and supplies",
+        "bench_type": {"id": 1, "name": "RF"},
+        "is_active": True,
+        "items": [
+            {
+                "id": 51,
+                "position": 0,
+                "label": "",
+                "quantity": 1,
+                "is_optional": False,
+                "criteria": "DSOX1204G",
+            },
+            {
+                "id": 52,
+                "position": 1,
+                "label": "",
+                "quantity": 2,
+                "is_optional": False,
+                "criteria": "Power supply",
+            },
+            {
+                "id": 53,
+                "position": 2,
+                "label": "Probe kit",
+                "quantity": 1,
+                "is_optional": True,
+                "criteria": "Probe",
+            },
+        ],
+    }
+
+
+def line(
+    item: dict[str, Any], status: str, missing: int, **extra: Any
+) -> dict[str, Any]:
+    return {
+        "item": item,
+        "status": status,
+        "missing": missing,
+        "on_bench": extra.get("on_bench", []),
+        "ready": extra.get("ready", []),
+        "ready_count": extra.get("ready_count", 0),
+        "with_problems": extra.get("with_problems", []),
+        "with_problems_count": extra.get("with_problems_count", 0),
+    }
+
+
+async def test_list_setup_templates(make_conversation, api):
+    route = api.get("/labs/bench-setup-templates").respond(json=page(template_json()))
+    script = Script(
+        ("tool", ("list_setup_templates", {"search": "RF"})), ("text", "One template.")
+    )
+    await make_conversation(script).handle(
+        "which setup templates are there?", no_status
+    )
+    assert route.calls.last.request.url.params["is_active"] == "true"
+    [tpl] = script.tool_returns()[0]["templates"]
+    assert tpl["needs"] == [
+        "1 × DSOX1204G",
+        "2 × Power supply",
+        "1 × Probe kit (optional)",
+    ]
+
+
+async def test_check_setup_template_against_bench(make_conversation, api):
+    api.get("/labs/bench-setup-templates").respond(
+        json=page(template_json(), template_json(id=6, name="RF conducted test v2"))
+    )
+    api.get("/labs/dashboard").respond(json=dashboard_page("RF Bench 7"))
+    items = template_json()["items"]
+    check = api.get("/labs/bench-setup-templates/5/check").respond(
+        json={
+            "data": {
+                "template": {"id": 5, "name": "RF conducted test"},
+                "bench": {"id": 7, "name": "RF Bench 7"},
+                "is_ready": False,
+                "lines": [
+                    line(
+                        items[0],
+                        "available",
+                        0,
+                        ready=[candidate(proximity="same_room")],
+                        ready_count=1,
+                    ),
+                    line(
+                        items[1],
+                        "short",
+                        1,
+                        on_bench=[
+                            {
+                                "id": 9,
+                                "sku": "PSU-9",
+                                "name": "PSU on bench",
+                                "kind": {"id": 1, "name": "PSU"},
+                            }
+                        ],
+                        with_problems=[
+                            candidate(
+                                id=403,
+                                name="PSU broken",
+                                warnings=[
+                                    {"code": "broken", "message": "The unit is broken."}
+                                ],
+                            )
+                        ],
+                        with_problems_count=1,
+                    ),
+                    line(items[2], "short", 1),
+                ],
+            }
+        }
+    )
+    script = Script(
+        (
+            "tool",
+            (
+                "check_setup_template",
+                {"template": "rf conducted test", "bench": "RF Bench 7"},
+            ),
+        ),
+        ("text", "One power supply is missing."),
+    )
+    await make_conversation(script).handle(
+        "can we set up RF conducted test on RF Bench 7?", no_status
+    )
+
+    assert check.calls.last.request.url.params["bench_id"] == "7"
+    result = script.tool_returns()[0]
+    assert result["can_be_set_up"] is False
+    scope, psu, probe = result["lines"]
+    assert scope["status"] == "available"
+    assert scope["take"][0]["nearness"] == "in this bench's room"
+    assert psu["need"] == "2 × Power supply"
+    assert psu["status"] == "short" and psu["missing"] == 1
+    assert psu["already_on_bench"] == ["PSU on bench"]
+    assert psu["with_problems"] == {
+        "count": 1,
+        "examples": [{"name": "PSU broken", "problems": ["The unit is broken."]}],
+    }
+    assert probe["optional"] is True and probe["need"] == "1 × Probe kit"
+
+
+async def test_check_setup_template_ambiguous_and_unknown(make_conversation, api):
+    api.get("/labs/bench-setup-templates").respond(
+        json=page(template_json(id=5, name="RF A"), template_json(id=6, name="RF B"))
+    )
+    script = Script(
+        ("tool", ("check_setup_template", {"template": "RF"})), ("text", "Which one?")
+    )
+    await make_conversation(script).handle("check the RF template", no_status)
+    assert script.tool_returns()[0]["templates"] == ["RF A", "RF B"]

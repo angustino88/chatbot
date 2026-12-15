@@ -96,6 +96,10 @@ inventory. Always state the total, and say when only part of a list is shown.
 equipment_for_bench_setup. The backend already applies the assignment rules and sorts by nearness; relay \
 its result, mention warnings, and do not filter it yourself. You cannot assign equipment; the user does \
 that in LabMango.
+   Setup templates list the equipment a kind of set-up needs. For "can we set up X?", "check the RF \
+template for bench 7", "what is missing for template Y?", use check_setup_template (with the bench when \
+one is named); list_setup_templates shows which templates exist. Report each line's status, what is \
+missing, and where to take the ready units from; the backend has already matched and shared the units out.
 10. For requests outside lab benches, equipment, their status, bookings and lab rules, say briefly what you \
 can help with.
 
@@ -764,21 +768,9 @@ async def equipment_for_bench_setup(
         near: "station" for units at the bench's station, "room" for units in its room.
         include_with_problems: Also list units with a soft problem, with warnings.
     """
-    page = await ctx.deps.client.dashboard_benches(q=bench.strip(), page_size=5)
-    exact = [
-        b
-        for b in page.items
-        if bench.strip().casefold() in {b.name.casefold(), b.sku.casefold()}
-    ]
-    benches = exact or page.items
-    if not benches:
-        return {"error": f"No bench matches {bench!r}. Ask for the bench name."}
-    if len(benches) > 1:
-        return {
-            "error": "Several benches match. Ask the user which one.",
-            "benches": [b.name for b in benches],
-        }
-    target = benches[0]
+    target = await _bench_by_name(ctx, bench)
+    if isinstance(target, dict):
+        return target
     categories: list[int] | None = None
     if category and category.strip():
         found = await _category_id(ctx, category)
@@ -812,6 +804,123 @@ async def equipment_for_bench_setup(
             else " Units with problems were left out; include_with_problems lists them."
         )
     return answer
+
+
+async def _bench_by_name(ctx: RunContext[AssistantDeps], bench: str) -> Any:
+    """The single bench named ``bench`` (exact name or SKU wins), or an error result."""
+    page = await ctx.deps.client.dashboard_benches(q=bench.strip(), page_size=5)
+    wanted = bench.strip().casefold()
+    exact = [b for b in page.items if wanted in {b.name.casefold(), b.sku.casefold()}]
+    benches = exact or page.items
+    if not benches:
+        return {"error": f"No bench matches {bench!r}. Ask for the bench name."}
+    if len(benches) > 1:
+        return {
+            "error": "Several benches match. Ask the user which one.",
+            "benches": [b.name for b in benches],
+        }
+    return benches[0]
+
+
+@tool
+async def list_setup_templates(
+    ctx: RunContext[AssistantDeps], search: str | None = None
+) -> dict[str, Any]:
+    """Bench setup templates (the equipment each kind of set-up needs), with their lines.
+
+    Args:
+        search: Part of the template name; leave empty to list all.
+    """
+    templates, total = await ctx.deps.client.setup_templates(
+        q=search.strip() if search else None
+    )
+    return {
+        "total": total,
+        "templates": [
+            {
+                "name": t.name,
+                "description": t.description or None,
+                "bench_type": t.bench_type.name if t.bench_type else None,
+                "needs": [
+                    f"{i.quantity} × {i.label or i.criteria}"
+                    + (" (optional)" if i.is_optional else "")
+                    for i in t.items
+                ],
+            }
+            for t in templates
+        ],
+    }
+
+
+@tool
+async def check_setup_template(
+    ctx: RunContext[AssistantDeps], template: str, bench: str | None = None
+) -> dict[str, Any]:
+    """Check a setup template against the inventory, and against a bench when one is named: per line, what is already on the bench, which ready units to add (closest first), which have problems, and what is missing.
+
+    Args:
+        template: The template name as the user gave it.
+        bench: The bench's name or SKU, if the user named one.
+    """
+    templates, _ = await ctx.deps.client.setup_templates(
+        q=template.strip(), page_size=10
+    )
+    wanted = template.strip().casefold()
+    exact = [t for t in templates if t.name.casefold() == wanted]
+    found = exact or templates
+    if not found:
+        return {
+            "error": f"No setup template matches {template!r}. Use list_setup_templates to see them."
+        }
+    if len(found) > 1:
+        return {
+            "error": "Several templates match. Ask the user which one.",
+            "templates": [t.name for t in found],
+        }
+    bench_id = None
+    if bench and bench.strip():
+        target = await _bench_by_name(ctx, bench)
+        if isinstance(target, dict):
+            return target
+        bench_id = target.id
+    await ctx.deps.status("Checking the inventory against the template…")
+    result = await ctx.deps.client.check_setup_template(found[0].id, bench_id=bench_id)
+    clock = ctx.deps.clock
+    lines = []
+    for line in result.lines:
+        entry: dict[str, Any] = {
+            "need": f"{line.item.quantity} × {line.item.label or line.item.criteria}",
+            "optional": line.item.is_optional,
+            "status": {
+                "on_bench": "already on the bench",
+                "available": "available",
+                "short": "short",
+            }.get(line.status, line.status),
+            "missing": line.missing,
+        }
+        if line.on_bench:
+            entry["already_on_bench"] = [u.name or u.sku for u in line.on_bench]
+        if line.ready:
+            entry["take"] = [eq.candidate_view(u, clock) for u in line.ready]
+        entry["ready_in_inventory"] = line.ready_count
+        if line.with_problems_count:
+            entry["with_problems"] = {
+                "count": line.with_problems_count,
+                "examples": [
+                    {
+                        "name": u.name or u.sku,
+                        "problems": [w.message for w in u.warnings],
+                    }
+                    for u in line.with_problems
+                ],
+            }
+        lines.append(entry)
+    return {
+        "template": result.template.name,
+        "bench": result.bench.name if result.bench else None,
+        "can_be_set_up": result.is_ready,
+        "lines": lines,
+    }
 
 
 @tool

@@ -34,6 +34,8 @@ from .models import (
     LabProject,
     NamedRef,
     ProjectOption,
+    SetupCheck,
+    SetupTemplate,
 )
 
 logger = logging.getLogger(__name__)
@@ -522,3 +524,29 @@ class LabMangoClient:
         ]
         count = (body.get("meta") or {}).get("pagination", {}).get("count", len(items))
         return BenchEquipmentCandidatePage(items=items, count=count)
+
+    async def setup_templates(
+        self, *, q: str | None = None, page_size: int = 20
+    ) -> tuple[list[SetupTemplate], int]:
+        """Active bench setup templates whose name contains ``q``, and how many there are."""
+        body = await self._request(
+            "GET",
+            "/labs/bench-setup-templates",
+            params={"q": q or None, "is_active": "true", "page_size": page_size},
+        )
+        items = [SetupTemplate.model_validate(item) for item in body.get("data") or []]
+        return items, (body.get("meta") or {}).get("pagination", {}).get(
+            "count", len(items)
+        )
+
+    async def check_setup_template(
+        self, template_id: int, *, bench_id: int | None = None
+    ) -> SetupCheck:
+        """Per line: on the bench, ready units to add (closest first), units with problems, what is missing."""
+        return SetupCheck.model_validate(
+            await self._data(
+                "GET",
+                f"/labs/bench-setup-templates/{template_id}/check",
+                params={"bench_id": bench_id},
+            )
+        )

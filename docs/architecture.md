@@ -38,6 +38,7 @@ browser widget ──WebSocket──▶ transport/websocket.py   auth, heartbeat
 | Rooms (cached per connection) | `GET /labs/dashboard/rooms` |
 | Equipment units with properties, location, loan and calibration (lab operators) | `GET /labs/equipment` (filters: `q`, `category`, `status`, `condition`, `lifecycle_state`, `on_loan`, `loan_overdue`, `assigned`) |
 | Equipment that can be set up on a bench, closest first, with warnings (lab operators) | `GET /labs/benches/{id}/equipment-candidates` (filters: `readiness`, `near`, `q`, `category`) |
+| Bench setup templates and their check (lab operators) | `GET /labs/bench-setup-templates?q=`, `GET /labs/bench-setup-templates/{id}/check?bench_id=` |
 | Equipment counts per category, kind, type, manufacturer, product model, department or group (lab operators) | `GET /labs/equipment/facets?dimension=` |
 
 The chatbot has no rules of its own about overlaps, durations, approval or downtime. It asks the backend
@@ -121,3 +122,12 @@ close each unit rests to the bench and attaches warnings, so the model only rela
 total. With `include_with_problems`, broken, in-maintenance, calibration-overdue and reserved units are
 listed too. The bot does not assign equipment. The backend design is in LabMango's
 `core/labs/features/equipment/docs/bench-equipment-candidates.md`.
+
+## Setup templates
+
+A LabMango setup template lists the equipment a kind of set-up needs, for example "1 × DSOX1204G,
+2 × power supply". `list_setup_templates` shows the templates. `check_setup_template` finds a template
+by name and, when the user names one, a bench, then calls the backend check. The backend returns, per
+line: units already on the bench, ready units to take (closest first, each unit counted once), units with
+problems and how many are missing, plus whether the set-up can be done. The model only relays this. Coordinators
+create and edit templates in LabMango (`/labs/bench-setup-templates`); the bot does not write them.

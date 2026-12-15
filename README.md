@@ -6,7 +6,9 @@ the live status of a bench, its computer and its equipment ("is DEMO-C-00969 fre
 offline in Room 101?", "what is on RF Bench 7?"). Lab coordinators can also query the equipment inventory:
 find units with their status, product model, serial number, location, loan and calibration, and count them
 by status, category, manufacturer or product model ("where is SN MY12345?", "how many N9020B analyzers are
-broken?").
+broken?"). They can also check a bench setup template against the inventory or a bench ("can we set up
+RF conducted test on RF Bench 7?"): per line, what is on the bench, which units to take, and what is
+missing.
 
 It is a FastAPI service with one [Pydantic AI](https://ai.pydantic.dev) tool-calling agent. The agent works
 on the LabMango REST API (`/api/labs/bench-bookings`, `/api/labs/benches/availability`, ...) as the signed-in

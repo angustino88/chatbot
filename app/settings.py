@@ -2,7 +2,7 @@
 
 from functools import lru_cache
 
-from pydantic import AliasChoices, Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -18,8 +18,6 @@ class Settings(BaseSettings):
     # LabMango backend -------------------------------------------------------
     LABMANGO_API_URL: str = Field(
         default="http://127.0.0.1:8000/api",
-        # BOOKING_API_BASE_URL is the pre-v2 name; still read so old .env files keep working.
-        validation_alias=AliasChoices("LABMANGO_API_URL", "BOOKING_API_BASE_URL"),
         description="LabMango REST API root, including the /api prefix",
     )
     LABMANGO_TLS_VERIFY: bool = Field(

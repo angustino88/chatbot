@@ -1,4 +1,4 @@
-# Architecture (v2)
+# Architecture
 
 ```
 browser widget ──WebSocket──▶ transport/websocket.py   auth, heartbeat, /exit, per-session turn lock
@@ -64,24 +64,19 @@ The write runs in the engine, not in a tool. Nothing the model outputs can carry
 
 ## Time
 
-The model reads and writes local wall-clock times (`2030-01-02T14:00`) in the user's zone. The zone is the
-`time_zone` from the auth frame, or else `utc_offset_minutes`. `Clock` turns these into offset-aware
+The model reads and writes local wall-clock times (`2030-01-02T14:00`) in the user's zone, the IANA
+`time_zone` from the auth frame. `Clock` turns these into offset-aware
 RFC 3339 times for the API, and API times back into text like "Tue 16 Dec 14:00–16:00". The current time
 is part of the instructions, which are rebuilt on every turn and never stored in history.
 
 ## Sessions
 
-The key is `chatbot:v2:session:{user_id}:{tab_id}`. It includes the authenticated user, so a tab id
+The key is `chatbot:session:{user_id}:{tab_id}`. It includes the authenticated user, so a tab id
 alone never reaches another user's conversation. The state holds the model history (trimmed to
 `HISTORY_MAX_TURNS` user turns, cut only at user prompts so tool calls stay paired), the pending action and
 the last bot message, which is replayed on reconnect. A Redis lock (`SET NX PX` with a token-checked release)
 lets only one turn run per session at a time, for example when a duplicated browser tab shares a tab id.
 
-## Changes from v1
+## Backend TLS
 
-- Removed: the 4-level intent router, conversation stack, per-capability state machines, the separate
-  extraction and recommendation agents, client-side slot arithmetic, fuzzy lab-name matching and the
-  unauthenticated `GET/DELETE /sessions` and `/llm-stats` endpoints.
-- Backend TLS verification is on by default (`LABMANGO_TLS_VERIFY`, `LABMANGO_CA_BUNDLE`). v1 turned it off.
-- `BOOKING_API_BASE_URL` is still read as an alias of `LABMANGO_API_URL`.
-- The WebSocket protocol is unchanged, apart from the new optional `time_zone` in the auth frame.
+The backend's TLS certificate is verified. Use `LABMANGO_CA_BUNDLE` for a private certificate authority.

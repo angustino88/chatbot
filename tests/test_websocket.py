@@ -21,7 +21,12 @@ from tests.conftest import (
     check_json,
 )
 
-AUTH = {"type": "auth", "token": TOKEN, "tab_id": "tab-1", "utc_offset_minutes": 420}
+AUTH = {
+    "type": "auth",
+    "token": TOKEN,
+    "tab_id": "tab-1",
+    "time_zone": "Asia/Ho_Chi_Minh",
+}
 
 
 @pytest.fixture
@@ -78,12 +83,19 @@ def test_rejected_token(make_app, api):
         }
 
 
-def test_malformed_auth(make_app):
-    with make_app() as client:
-        with connect(
-            client, {"type": "auth", "token": "not-a-jwt", "tab_id": "t"}
-        ) as ws:
-            assert ws.receive_json()["error_code"] == "INVALID_AUTH_FORMAT"
+@pytest.mark.parametrize(
+    "frame",
+    [
+        {**AUTH, "token": "not-a-jwt"},
+        {**AUTH, "time_zone": "Mars/Olympus"},
+        {k: v for k, v in AUTH.items() if k != "time_zone"},
+        {**AUTH, "utc_offset_minutes": 420},
+    ],
+    ids=["not-a-jwt", "unknown-zone", "no-zone", "unknown-field"],
+)
+def test_malformed_auth(make_app, frame):
+    with make_app() as client, connect(client, frame) as ws:
+        assert ws.receive_json()["error_code"] == "INVALID_AUTH_FORMAT"
 
 
 def test_ping_pong_and_exit(make_app, api):

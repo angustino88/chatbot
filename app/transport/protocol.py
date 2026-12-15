@@ -1,4 +1,4 @@
-"""WebSocket message shapes. Compatible with the LabMango web chat widget.
+"""WebSocket message shapes spoken with the LabMango web chat widget.
 
 Client → server: ``auth`` (first frame), ``user_message``, ``ping``, ``pong``.
 Server → client: ``auth_success``, ``auth_error``, ``bot_message``, ``bot_state``, ``ping``, ``pong``,
@@ -10,7 +10,9 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from app.assistant.clock import load_time_zone
 
 
 def _now() -> str:
@@ -20,6 +22,8 @@ def _now() -> str:
 
 
 class AuthRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     type: Literal["auth"]
     token: str = Field(
         min_length=1, max_length=8192, description="The user's LabMango access token"
@@ -27,17 +31,17 @@ class AuthRequest(BaseModel):
     tab_id: str = Field(
         min_length=1, max_length=64, description="Client UUID, one per browser tab"
     )
-    utc_offset_minutes: int | None = Field(
-        default=None,
-        ge=-14 * 60,
-        le=14 * 60,
-        description="-new Date().getTimezoneOffset()",
-    )
-    time_zone: str | None = Field(
-        default=None,
+    time_zone: str = Field(
+        min_length=1,
         max_length=64,
-        description="IANA zone, Intl.DateTimeFormat().resolvedOptions().timeZone. Preferred over the offset.",
+        description="IANA zone: Intl.DateTimeFormat().resolvedOptions().timeZone",
     )
+
+    @field_validator("time_zone")
+    @classmethod
+    def _known_zone(cls, value: str) -> str:
+        load_time_zone(value)
+        return value
 
 
 class AuthSuccess(BaseModel):
@@ -54,7 +58,6 @@ class AuthError(BaseModel):
 class BotState(BaseModel):
     type: Literal["bot_state"] = "bot_state"
     status: str
-    node: str | None = None
     timestamp: str = Field(default_factory=_now)
 
 

@@ -9,7 +9,7 @@ from typing import Any
 from fastapi import WebSocket, WebSocketDisconnect
 from pydantic import ValidationError
 
-from app.assistant.clock import Clock, resolve_time_zone
+from app.assistant.clock import Clock, load_time_zone
 from app.assistant.deps import SessionExpired
 from app.conversation.engine import EXIT, Conversation
 from app.conversation.store import session_key
@@ -108,7 +108,7 @@ class Connection:
             return None
         except (ValidationError, ValueError, TypeError):
             await self.reject(
-                "Expected {type: 'auth', token, tab_id} as the first message.",
+                "Expected {type: 'auth', token, tab_id, time_zone} as the first message.",
                 "INVALID_AUTH_FORMAT",
                 CLOSE_BAD_AUTH,
             )
@@ -149,9 +149,7 @@ class Connection:
             store=self.services.store,
             client=client,
             user=user,
-            clock=Clock(
-                resolve_time_zone(request.time_zone, request.utc_offset_minutes)
-            ),
+            clock=Clock(load_time_zone(request.time_zone)),
             model=self.services.model,
             max_turns=self.settings.HISTORY_MAX_TURNS,
             turn_timeout=self.settings.TURN_TIMEOUT_SECONDS,

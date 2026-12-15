@@ -7,32 +7,26 @@ RFC 3339 times. This module is the only place the two meet.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone, tzinfo
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
-def resolve_time_zone(name: str | None, utc_offset_minutes: int | None) -> tzinfo:
-    """An IANA zone when the client named a valid one, else its fixed UTC offset, else UTC."""
-    if name:
-        try:
-            return ZoneInfo(name)
-        except (ZoneInfoNotFoundError, ValueError):
-            pass
-    if utc_offset_minutes is not None and -14 * 60 <= utc_offset_minutes <= 14 * 60:
-        return timezone(timedelta(minutes=utc_offset_minutes))
-    return timezone.utc
+def load_time_zone(name: str) -> ZoneInfo:
+    """The IANA zone ``name``. Raises ``ValueError`` for an unknown or malformed name."""
+    try:
+        return ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError) as exc:
+        raise ValueError(f"unknown time zone {name!r}") from exc
 
 
-def describe_time_zone(tz: tzinfo) -> str:
-    key = getattr(tz, "key", None)
+def describe_time_zone(tz: ZoneInfo) -> str:
     offset = datetime.now(tz).strftime("%z")
-    label = f"UTC{offset[:3]}:{offset[3:]}"
-    return f"{key} ({label})" if key else label
+    return f"{tz.key} (UTC{offset[:3]}:{offset[3:]})"
 
 
 @dataclass(frozen=True)
 class Clock:
-    tz: tzinfo
+    tz: ZoneInfo
 
     def now(self) -> datetime:
         return datetime.now(self.tz).replace(microsecond=0)

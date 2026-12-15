@@ -234,7 +234,7 @@ def store() -> MemorySessionStore:
 def make_conversation(client, store, clock) -> Callable[[Script], Conversation]:
     def make(script: Script) -> Conversation:
         return Conversation(
-            key="chatbot:v2:session:5:tab-1",
+            key="chatbot:session:5:tab-1",
             store=store,
             client=client,
             user=CurrentUser.model_validate(ME),

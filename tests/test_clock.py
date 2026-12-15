@@ -1,13 +1,16 @@
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 
-from app.assistant.clock import Clock, humanize_minutes, resolve_time_zone
+import pytest
+
+from app.assistant.clock import Clock, humanize_minutes, load_time_zone
 from tests.conftest import TZ
 
 
-def test_resolve_prefers_iana_zone_then_offset_then_utc():
-    assert resolve_time_zone("Asia/Ho_Chi_Minh", 0).key == "Asia/Ho_Chi_Minh"
-    assert resolve_time_zone("Not/AZone", 420) == timezone(timedelta(minutes=420))
-    assert resolve_time_zone(None, None) == timezone.utc
+def test_load_time_zone_accepts_only_iana_names():
+    assert load_time_zone("Asia/Ho_Chi_Minh").key == "Asia/Ho_Chi_Minh"
+    for bad in ("Not/AZone", "+07:00", "../etc/passwd"):
+        with pytest.raises(ValueError):
+            load_time_zone(bad)
 
 
 def test_parse_reads_naive_times_as_local():

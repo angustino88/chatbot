@@ -30,7 +30,7 @@ def session_key(user_id: int, tab_id: str) -> str:
         raise ValueError(
             "tab_id must be 1-64 characters of letters, digits, '-' or '_'"
         )
-    return f"chatbot:v2:session:{user_id}:{tab_id}"
+    return f"chatbot:session:{user_id}:{tab_id}"
 
 
 class SessionState(BaseModel):

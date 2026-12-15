@@ -7,10 +7,6 @@ It is a FastAPI service with one [Pydantic AI](https://ai.pydantic.dev) tool-cal
 on the LabMango REST API (`/api/labs/bench-bookings`, `/api/labs/benches/availability`, ...) as the signed-in
 user, so the backend applies that user's permissions. Conversation state lives in Redis.
 
-Version 2 is a rewrite for the redesigned LabMango backend (bench bookings). v1 used
-`/labs/lab-bookings`, `/labs/lab-informations` and `/labs/lab-dashboard/summary`. The first two no longer
-exist, and `/labs/lab-dashboard` is now the leaderboard.
-
 ## Quick start
 
 1. Copy [.env.example](.env.example) to `.env`. Set `LABMANGO_API_URL` (including `/api`) and the LLM settings.
@@ -36,18 +32,14 @@ uv run uvicorn app.main:app --reload --port 1305
 
 ## WebSocket protocol
 
-The protocol is unchanged from v1, so the existing LabMango web chat widget works as it is.
-
 The first frame must be `auth`, within 10 seconds. The token is the user's LabMango access token. The
-chatbot checks it with `GET /api/users/me`.
+chatbot checks it with `GET /api/users/me`. `time_zone` is the browser's IANA zone
+(`Intl.DateTimeFormat().resolvedOptions().timeZone`); all four fields are required and no others are
+accepted.
 
 ```json
-{ "type": "auth", "token": "<jwt>", "tab_id": "<uuid per browser tab>",
-  "utc_offset_minutes": 420, "time_zone": "Asia/Ho_Chi_Minh" }
+{ "type": "auth", "token": "<jwt>", "tab_id": "<uuid per browser tab>", "time_zone": "Asia/Ho_Chi_Minh" }
 ```
-
-`time_zone` (IANA name) is optional and new in v2. When it is given, it is used instead of
-`utc_offset_minutes`, so daylight-saving changes are handled.
 
 | Direction | Frame | Notes |
 | --- | --- | --- |

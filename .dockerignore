@@ -1,0 +1,41 @@
+# VCS
+.git
+.gitignore
+
+# Python caches / virtual env
+.venv
+__pycache__
+**/__pycache__
+*.pyc
+*.pyo
+*.pyd
+
+# Local env and secrets
+.env
+.env.*
+tls/
+ssl_certificates/
+**/*.key
+**/*.pem
+**/*.crt
+**/*.cer
+**/*.pfx
+**/*.p12
+
+# Tooling / test artifacts
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.coverage
+htmlcov
+
+# Local docs / generated files not needed for image build
+pydantic-ai-docs
+llms-full.txt
+*.html
+
+# IDE / OS
+.vscode
+.idea
+.DS_Store
+Thumbs.db

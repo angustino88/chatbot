@@ -33,6 +33,9 @@ browser widget ──WebSocket──▶ transport/websocket.py   auth, heartbeat
 | Create, change, cancel | `POST /labs/bench-bookings`, `PATCH /labs/bench-bookings/{id}`, `POST /labs/bench-bookings/{id}/actions/cancel`, all with `Idempotency-Key` |
 | Projects | `GET /labs/lab-projects/options?active_on=`, `GET /labs/lab-projects/{id}` |
 | Lab status | `GET /labs/dashboard/summary` |
+| Resource status: benches with lifecycle, condition, current booking and computer activity | `GET /labs/dashboard` (filters: `q`, `activity_status`, `condition`, `lifecycle_status`, `has_computing`, `is_booked`, `is_favorite`, `location`) |
+| One bench with its equipment, licenses, samples and upcoming bookings | `GET /labs/dashboard/benches/{id}` |
+| Rooms (cached per connection) | `GET /labs/dashboard/rooms` |
 
 The chatbot has no rules of its own about overlaps, durations, approval or downtime. It asks the backend
 (`actions/check`) and reports the backend's own problem messages and alternatives.
@@ -41,6 +44,18 @@ The chatbot has no rules of its own about overlaps, durations, approval or downt
 
 Read tools: `get_booking_rules`, `read_lab_guidelines`, `find_projects`, `find_available_benches`,
 `list_my_bookings`, `get_booking_by_code`, `lab_overview`, `present_choices`.
+
+Resource status tools (read only, every Labs role may use them): `check_resource_status` (a bench by name or
+SKU, or the bench holding a named computer, sample or license), `resource_details`, `find_resources_by_status`
+and `list_rooms`. `app/assistant/resources.py` turns dashboard data into plain views:
+
+- Lifecycle, condition, current booking and computer activity stay separate fields. `free_right_now` is true
+  only for an in-service, operational, unbooked bench whose computer is not in use or in maintenance.
+- Other people are never named: a booking is "yours" or "someone else's" (unknown when the backend does not
+  say), and only the user's own booking codes are shown. Remote-session users, client computers and IP
+  addresses are dropped before anything reaches the model.
+- The backend search does not cover equipment names, so when `q` finds nothing, `check_resource_status` looks
+  through the benches with a computer (at most 3 pages of 100) for a matching computer, sample or license.
 
 Proposal tools: `propose_new_booking`, `propose_booking_change`, `propose_cancellation`. Each one checks
 the request with the backend. If the request can go ahead, the tool stores a `PendingAction` with a summary

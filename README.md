@@ -1,7 +1,9 @@
 # LabMango booking assistant
 
 A chat assistant for LabMango bench bookings, served over a WebSocket. Users can find free benches, book
-them, view, move or cancel their own bookings, ask about the booking rules and check how busy the lab is.
+them, view, move or cancel their own bookings, ask about the booking rules, check how busy the lab is, and check
+the live status of a bench, its computer and its equipment ("is DEMO-C-00969 free?", "which computers are
+offline in Room 101?", "what is on RF Bench 7?").
 
 It is a FastAPI service with one [Pydantic AI](https://ai.pydantic.dev) tool-calling agent. The agent works
 on the LabMango REST API (`/api/labs/bench-bookings`, `/api/labs/benches/availability`, ...) as the signed-in

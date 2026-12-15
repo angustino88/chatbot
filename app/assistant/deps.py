@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from app.labmango.client import LabMangoClient
-from app.labmango.models import BookingPolicy, CurrentUser
+from app.labmango.models import BookingPolicy, CurrentUser, NamedRef
 
 from .actions import PendingAction
 from .clock import Clock
@@ -39,3 +39,8 @@ class AssistantDeps:
         if "policy" not in self.cache:
             self.cache["policy"] = await self.client.booking_policy()
         return self.cache["policy"]
+
+    async def rooms(self) -> list[NamedRef]:
+        if "rooms" not in self.cache:
+            self.cache["rooms"] = await self.client.dashboard_rooms()
+        return self.cache["rooms"]

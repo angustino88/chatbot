@@ -180,3 +180,92 @@ class DashboardSummary(_Model):
     condition_distribution: dict[str, int] = Field(default_factory=dict)
     activity_distribution: dict[str, int] = Field(default_factory=dict)
     utilization_rate: float = 0.0
+
+
+# Resource status (operational dashboard) ------------------------------------------
+#
+# ``GET /labs/dashboard`` and ``GET /labs/dashboard/benches/{id}`` are readable by every Labs role. Lifecycle,
+# condition, booking and live computer activity are separate states; they are kept apart here as well.
+
+
+class DashboardLocation(_Model):
+    station: NamedRef | None = None
+    room: NamedRef | None = None
+    building: NamedRef | None = None
+    slot_label: str | None = None
+
+
+class DashboardBooking(_Model):
+    id: int
+    booking_code: str
+    starts_at: datetime
+    ends_at: datetime
+    status: str
+    user: UserRef | None = None
+
+
+class DashboardComputing(_Model):
+    id: int
+    sku: str = ""
+    name: str = ""
+    activity_status: str
+    status_started_at: datetime | None = None
+    last_agent_report_at: datetime | None = None
+    is_stale: bool | None = None
+
+
+class EquipmentRef(_Model):
+    id: int
+    sku: str = ""
+    name: str = ""
+
+
+class DashboardEquipmentActivity(_Model):
+    status: str
+    last_agent_report_at: datetime | None = None
+    is_stale: bool | None = None
+
+
+class DashboardEquipmentItem(_Model):
+    id: int
+    sku: str = ""
+    name: str = ""
+    role: str = ""
+    computing_activity: DashboardEquipmentActivity | None = None
+    licenses: list[EquipmentRef] = Field(default_factory=list)
+
+
+class DashboardEquipmentGroup(_Model):
+    id: int | None = None
+    name: str
+    equipment: list[DashboardEquipmentItem] = Field(default_factory=list)
+
+
+class DashboardBench(_Model):
+    id: int
+    sku: str = ""
+    name: str
+    lifecycle_status: Choice
+    condition: Choice
+    bench_group: NamedRef | None = None
+    bench_type: NamedRef | None = None
+    location: DashboardLocation | None = None
+    is_favorite: bool = False
+    current_booking: DashboardBooking | None = None
+    computing: DashboardComputing | None = None
+    samples: list[EquipmentRef] = Field(default_factory=list)
+    licenses: list[EquipmentRef] = Field(default_factory=list)
+    assigned_equipment_count: int = 0
+
+
+class DashboardBenchDetail(DashboardBench):
+    description: str = ""
+    documentation_url: str = ""
+    criticality: str = ""
+    equipment_by_category: list[DashboardEquipmentGroup] = Field(default_factory=list)
+    upcoming_bookings: list[DashboardBooking] = Field(default_factory=list)
+
+
+class DashboardBenchPage(_Model):
+    items: list[DashboardBench]
+    count: int

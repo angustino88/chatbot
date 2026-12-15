@@ -17,6 +17,7 @@ from pydantic_ai import Agent, ModelRetry, RunContext
 from app.labmango.client import ApiError
 from app.labmango.models import Booking, BookingCheckResult
 
+from . import resources
 from .actions import PendingAction
 from .clock import describe_time_zone, humanize_minutes
 from .deps import AssistantDeps, SessionExpired
@@ -26,6 +27,11 @@ logger = logging.getLogger(__name__)
 KNOWLEDGE_DIR = Path(__file__).parent / "knowledge"
 MAX_AVAILABILITY_WINDOW = timedelta(days=14)
 MAX_CHOICES = 6
+MAX_STATUS_MATCHES = 5
+MAX_STATUS_LIST = 20
+# Benches with a computer scanned when looking a computer, sample or license up by name.
+EQUIPMENT_SCAN_PAGES = 3
+EQUIPMENT_SCAN_PAGE_SIZE = 100
 
 agent: Agent[AssistantDeps, str] = Agent(
     deps_type=AssistantDeps, output_type=str, retries=2
@@ -38,7 +44,8 @@ def instructions(ctx: RunContext[AssistantDeps]) -> str:
     now = clock.now()
     return f"""\
 You are the LabMango booking assistant. LabMango manages the lab's rooms, stations and benches. You help \
-{ctx.deps.user.name} find free benches, book them, and view, change or cancel their own bench bookings.
+{ctx.deps.user.name} find free benches, book them, view, change or cancel their own bench bookings, and \
+check the live status of the lab's benches and their computers and equipment.
 
 Current time: {now:%A %Y-%m-%d %H:%M} in {describe_time_zone(clock.tz)}. Read every date and time the user \
 gives in this time zone. Tools take and return local times as YYYY-MM-DDTHH:MM.
@@ -48,6 +55,9 @@ Domain
 to a lab project, and has a short reason.
 - A booking has a code (shown to users), a status (reserved, in progress, completed, cancelled, expired) and \
 an approval status (pending, approved, rejected). Long bookings need a lab coordinator's approval.
+- A bench has separate states; never merge them: lifecycle (planned, in service, retired), condition \
+(operational, in maintenance, out of service), whether it is booked right now, and the live activity of its \
+computer (free, active = a session is open, inactive, offline, maintaining).
 
 How to work
 1. Use tools for every fact about benches, availability, bookings, projects and rules. Never invent bench \
@@ -66,7 +76,13 @@ propose it again.
 6. To change or cancel, identify the booking first with list_my_bookings or get_booking_by_code. Ask which \
 one when several match.
 7. Answer questions about booking rules with get_booking_rules and read_lab_guidelines.
-8. For requests outside lab benches, bookings and lab rules, say briefly what you can help with.
+8. Status questions ("is bench X working?", "is computer Y free?", "what is on bench Z?"): use \
+check_resource_status for a named bench, computer, sample or license, resource_details for its equipment, \
+documentation and upcoming bookings, find_resources_by_status for lists ("which computers are offline?", \
+"free benches in Room 101"), and lab_overview for overall numbers. Status describes right now only; to \
+know whether a bench can be booked for a period, use find_available_benches. Relay each result's summary; \
+never name who else is using or has booked a bench.
+9. For requests outside lab benches, their status, bookings and lab rules, say briefly what you can help with.
 
 Buttons: present_choices shows up to {MAX_CHOICES} buttons, and the user cannot type while they are \
 shown. Use it only for a short list of known options, and add an option such as "Something else" when the \
@@ -368,17 +384,158 @@ async def get_booking_by_code(
 
 @tool
 async def lab_overview(ctx: RunContext[AssistantDeps]) -> dict[str, Any]:
-    """How busy the lab is right now: bench counts, active bookings, utilisation and activity breakdown."""
+    """How busy the lab is right now: bench counts, active bookings, utilisation, and counts by lifecycle, condition and computer activity."""
     await ctx.deps.status("Checking the lab dashboard…")
     summary = await ctx.deps.client.dashboard_summary()
     return {
         "total_benches": summary.total_benches,
         "active_bookings": summary.active_bookings_count,
         "utilisation_percent": round(summary.utilization_rate, 1),
-        "activity": summary.activity_distribution,
+        "lifecycle": summary.lifecycle_distribution,
+        "computer_activity": summary.activity_distribution,
         "condition": summary.condition_distribution,
         "your_favorite_benches": summary.favorited_benches_count,
     }
+
+
+# Resource status tools ----------------------------------------------------------
+
+
+async def _room_id(ctx: RunContext[AssistantDeps], room: str) -> int | dict[str, Any]:
+    """The id of the room named ``room``, or an error result listing the rooms."""
+    rooms = await ctx.deps.rooms()
+    wanted = room.strip().casefold()
+    exact = [r for r in rooms if r.name.casefold() == wanted]
+    partial = exact or [r for r in rooms if wanted in r.name.casefold()]
+    if len(partial) == 1:
+        return partial[0].id
+    names = [r.name for r in (partial or rooms)][:30]
+    return {
+        "error": f"No single room matches {room!r}. Ask the user which room they mean.",
+        "rooms": names,
+    }
+
+
+@tool
+async def check_resource_status(
+    ctx: RunContext[AssistantDeps], name: str
+) -> dict[str, Any]:
+    """Live status of a bench by its name or SKU, or of the bench holding a named computer, sample or license: in service or not, working or under maintenance, booked right now, computer activity.
+
+    Args:
+        name: The bench, computer, sample or license name or SKU as the user gave it.
+    """
+    text = name.strip()
+    if not text:
+        raise ModelRetry("Give the name of the bench or computer.")
+    await ctx.deps.status("Checking the status…")
+    client, clock, user_id = ctx.deps.client, ctx.deps.clock, ctx.deps.user.id
+    page = await client.dashboard_benches(q=text, page_size=MAX_STATUS_MATCHES)
+    matches, total = list(page.items), page.count
+    if not matches:
+        # The backend search covers benches, locations and hosts, not equipment names: look through
+        # the benches with a computer, a bounded number of pages.
+        for number in range(1, EQUIPMENT_SCAN_PAGES + 1):
+            scan = await client.dashboard_benches(
+                has_computing=True, page=number, page_size=EQUIPMENT_SCAN_PAGE_SIZE
+            )
+            matches.extend(
+                b for b in scan.items if resources.matches_equipment(b, text)
+            )
+            if number * EQUIPMENT_SCAN_PAGE_SIZE >= scan.count:
+                break
+        total = len(matches)
+    if not matches:
+        return {
+            "matches": [],
+            "note": f"Nothing named {text!r} was found. Ask for the exact bench or computer name, "
+            "or use find_resources_by_status to list benches.",
+        }
+    return {
+        "matches": [
+            resources.status_view(b, clock, user_id)
+            for b in matches[:MAX_STATUS_MATCHES]
+        ],
+        "more_match": total > MAX_STATUS_MATCHES,
+    }
+
+
+@tool
+async def resource_details(
+    ctx: RunContext[AssistantDeps], bench_id: int
+) -> dict[str, Any]:
+    """Full status of one bench: its states, equipment and their activity, licenses, samples, documentation and upcoming bookings.
+
+    Args:
+        bench_id: The bench's id from check_resource_status, find_resources_by_status or find_available_benches.
+    """
+    await ctx.deps.status("Loading the bench details…")
+    bench = await ctx.deps.client.dashboard_bench(bench_id)
+    return resources.detail_view(bench, ctx.deps.clock, ctx.deps.user.id)
+
+
+@tool
+async def find_resources_by_status(
+    ctx: RunContext[AssistantDeps],
+    computer_status: Literal["free", "active", "inactive", "offline", "maintaining"]
+    | None = None,
+    condition: Literal["operational", "in_maintenance", "out_of_service"] | None = None,
+    booked_now: bool | None = None,
+    has_computer: bool | None = None,
+    room: str | None = None,
+    search: str | None = None,
+    favorites_only: bool = False,
+    include_not_in_service: bool = False,
+) -> dict[str, Any]:
+    """List benches by their current status, e.g. offline computers, benches under maintenance, unbooked benches in a room, the user's favourites.
+
+    Args:
+        computer_status: Live activity of the bench's computer.
+        condition: Whether the bench works.
+        booked_now: True for benches booked right now, False for benches not booked right now.
+        has_computer: True for benches with a computer, False for benches without one.
+        room: Room name as the user gave it.
+        search: Text in the bench name, SKU, group or location.
+        favorites_only: Only the user's favourite benches.
+        include_not_in_service: Also list planned and retired benches.
+    """
+    location = None
+    if room and room.strip():
+        found = await _room_id(ctx, room)
+        if isinstance(found, dict):
+            return found
+        location = found
+    await ctx.deps.status("Checking bench status…")
+    page = await ctx.deps.client.dashboard_benches(
+        q=search,
+        activity_status=computer_status,
+        condition=condition,
+        lifecycle_status=None if include_not_in_service else "in_service",
+        has_computing=has_computer,
+        is_booked=booked_now,
+        is_favorite=True if favorites_only else None,
+        location=location,
+        page_size=MAX_STATUS_LIST,
+    )
+    clock, user_id = ctx.deps.clock, ctx.deps.user.id
+    benches = [
+        {
+            key: value
+            for key, value in resources.status_view(b, clock, user_id).items()
+            if key in {"bench_id", "bench", "location", "free_right_now", "summary"}
+        }
+        for b in page.items
+    ]
+    answer: dict[str, Any] = {"total": page.count, "benches": benches}
+    if page.count > len(benches):
+        answer["note"] = f"Only the first {len(benches)} of {page.count} are listed."
+    return answer
+
+
+@tool
+async def list_rooms(ctx: RunContext[AssistantDeps]) -> dict[str, Any]:
+    """The lab's rooms."""
+    return {"rooms": [r.name for r in await ctx.deps.rooms()]}
 
 
 @tool

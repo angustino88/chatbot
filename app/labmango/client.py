@@ -21,8 +21,12 @@ from .models import (
     BookingPage,
     BookingPolicy,
     CurrentUser,
+    DashboardBench,
+    DashboardBenchDetail,
+    DashboardBenchPage,
     DashboardSummary,
     LabProject,
+    NamedRef,
     ProjectOption,
 )
 
@@ -363,3 +367,52 @@ class LabMangoClient:
         return DashboardSummary.model_validate(
             await self._data("GET", "/labs/dashboard/summary")
         )
+
+    async def dashboard_benches(
+        self,
+        *,
+        q: str | None = None,
+        activity_status: str | None = None,
+        condition: str | None = None,
+        lifecycle_status: str | None = None,
+        has_computing: bool | None = None,
+        is_booked: bool | None = None,
+        is_favorite: bool | None = None,
+        location: int | None = None,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> DashboardBenchPage:
+        """Benches with their live status: lifecycle, condition, current booking, computer activity."""
+        body = await self._request(
+            "GET",
+            "/labs/dashboard",
+            params={
+                "q": q or None,
+                "activity_status": activity_status,
+                "condition": condition,
+                "lifecycle_status": lifecycle_status,
+                "has_computing": _bool(has_computing)
+                if has_computing is not None
+                else None,
+                "is_booked": _bool(is_booked) if is_booked is not None else None,
+                "is_favorite": _bool(is_favorite) if is_favorite is not None else None,
+                "location": location,
+                "page": page,
+                "page_size": page_size,
+            },
+        )
+        items = [DashboardBench.model_validate(item) for item in body.get("data") or []]
+        count = (body.get("meta") or {}).get("pagination", {}).get("count", len(items))
+        return DashboardBenchPage(items=items, count=count)
+
+    async def dashboard_bench(self, bench_id: int) -> DashboardBenchDetail:
+        """One bench's status with its equipment and upcoming bookings."""
+        return DashboardBenchDetail.model_validate(
+            await self._data("GET", f"/labs/dashboard/benches/{bench_id}")
+        )
+
+    async def dashboard_rooms(self) -> list[NamedRef]:
+        data = await self._data(
+            "GET", "/labs/dashboard/rooms", params={"page_size": 100}
+        )
+        return [NamedRef.model_validate(item) for item in data or []]

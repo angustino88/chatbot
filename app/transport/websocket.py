@@ -153,6 +153,10 @@ class Connection:
             model=self.services.model,
             max_turns=self.settings.HISTORY_MAX_TURNS,
             turn_timeout=self.settings.TURN_TIMEOUT_SECONDS,
+            model_settings=self.services.model_settings,
+            meter=self.services.meter,
+            budget=self.services.budget,
+            pricing=self.services.pricing,
         )
         await self.send(
             AuthSuccess(session_id=await conversation.session_id()).model_dump()

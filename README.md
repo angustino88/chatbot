@@ -1,7 +1,14 @@
 # LabMango booking assistant
 
 A chat assistant for LabMango bench bookings, served over a WebSocket. Users can find free benches, book
-them, view, move or cancel their own bookings, ask about the booking rules and check how busy the lab is.
+them, view, move or cancel their own bookings, ask about the booking rules, check how busy the lab is, and check
+the live status of a bench, its computer and its equipment ("is DEMO-C-00969 free?", "which computers are
+offline in Room 101?", "what is on RF Bench 7?"). Lab coordinators can also query the equipment inventory:
+find units with their status, product model, serial number, location, loan and calibration, and count them
+by status, category, manufacturer or product model ("where is SN MY12345?", "how many N9020B analyzers are
+broken?"). They can also check a bench setup template against the inventory or a bench ("can we set up
+RF conducted test on RF Bench 7?"): per line, what is on the bench, which units to take, and what is
+missing.
 
 It is a FastAPI service with one [Pydantic AI](https://ai.pydantic.dev) tool-calling agent. The agent works
 on the LabMango REST API (`/api/labs/bench-bookings`, `/api/labs/benches/availability`, ...) as the signed-in
@@ -9,8 +16,10 @@ user, so the backend applies that user's permissions. Conversation state lives i
 
 ## Quick start
 
-1. Copy [.env.example](.env.example) to `.env`. Set `LABMANGO_API_URL` (including `/api`) and the LLM settings.
-   The model must support tool calling.
+1. Copy [.env.example](.env.example) to `.env`. Set `LABMANGO_API_URL` (including `/api`) and the LLM settings:
+   Claude Haiku 5.5 through the Anthropic API (`LLM_PROVIDER=anthropic`, `MODEL_NAME=claude-haiku-5-5`, your
+   Anthropic API key in `LLM_API_KEY`), or any OpenAI-compatible endpoint with tool calling
+   (`LLM_PROVIDER=openai`, `LLM_BASE_URL`, `LLM_API_KEY`, `MODEL_NAME`).
 2. Start the development stack:
 
    ```bash
@@ -30,6 +39,73 @@ uv sync
 uv run uvicorn app.main:app --reload --port 1305
 ```
 
+## Company LLM gateway
+
+Both providers can go through a company gateway or proxy instead of the provider's own API. Point
+`LLM_BASE_URL` at the gateway: for `LLM_PROVIDER=openai`, the URL the gateway gives for OpenAI-style chat
+completions (`.../v1`); for `anthropic`, the URL in front of the Anthropic Messages API (without `/v1`).
+Then describe what the gateway expects:
+
+| Setting | Use | Example |
+| --- | --- | --- |
+| `LLM_AUTH_HEADER` | Header the gateway reads the key from, instead of the provider's own (`Authorization: Bearer` for openai, `x-api-key` for anthropic). The key in `LLM_API_KEY` is then sent only in this header. | `api-key`, `X-Gateway-Key`, `Authorization` |
+| `LLM_AUTH_PREFIX` | Word before the key in that header; empty sends the key alone | `Bearer`, `Token` |
+| `LLM_EXTRA_HEADERS` | JSON object of headers added to every request (team, project or cost-center tags). Keys are refused here; use `LLM_API_KEY`. | `{"X-Team": "lab", "X-Cost-Center": "4711"}` |
+| `LLM_EXTRA_QUERY` | JSON object of query parameters added to every request | `{"api-version": "2024-10-21"}` |
+| `LLM_CA_BUNDLE` | CA bundle for a gateway signed by a company CA (or `LLM_TLS_VERIFY=false`, for testing only) | `/etc/ssl/certs/company-ca.pem` |
+| `PROXY_URL` | HTTP proxy between the chatbot and the gateway | `http://proxy.corp:3128` |
+| `LLM_CLIENT_CERT`, `LLM_CLIENT_KEY`, `LLM_CLIENT_KEY_PASSWORD` | Client certificate and key (PEM) for a gateway that requires mutual TLS | `/etc/llm/chatbot.pem` |
+| `LLM_OAUTH_TOKEN_URL`, `LLM_OAUTH_CLIENT_ID`, `LLM_OAUTH_CLIENT_SECRET` | OAuth 2.0 client credentials: the chatbot fetches a token and sends it as `Authorization: Bearer` | `https://login.microsoftonline.com/<tenant>/oauth2/v2.0/token` |
+| `LLM_OAUTH_SCOPE`, `LLM_OAUTH_AUDIENCE` | What the token is for, as the identity provider expects it | `api://llm-gateway/.default` |
+| `LLM_OAUTH_CLIENT_AUTH` | `body` (default) sends the client id and secret as form fields, `basic` as HTTP Basic | `basic` |
+
+Azure OpenAI, for example: `LLM_PROVIDER=openai`,
+`LLM_BASE_URL=https://<resource>.openai.azure.com/openai/deployments/<deployment>`, `LLM_AUTH_HEADER=api-key`,
+`LLM_EXTRA_QUERY={"api-version": "2024-10-21"}`.
+
+With OAuth, `LLM_API_KEY` is optional. When the gateway wants both (an Azure API Management subscription key
+next to the token, for example), set `LLM_API_KEY` with `LLM_AUTH_HEADER=Ocp-Apim-Subscription-Key`. The
+token is reused until 60 seconds before it expires; if the gateway still answers 401, the chatbot fetches a
+new token and retries that request once. A failing token endpoint ends the turn with the usual apology and is
+logged with its status and OAuth error code, never the secret.
+
+The gateway must pass tool calls through and return token usage in its responses, or the usage report and
+the token limits see zero.
+
+## Token usage and budget
+
+Every answered message is measured: model calls, tool calls, input tokens (uncached, cache reads and cache
+writes), output tokens, estimated cost and latency. Totals are kept in Redis per UTC day, for everyone and
+per user, for `USAGE_RETENTION_DAYS` (40). Each turn is also logged as a `turn_usage {...}` JSON line.
+
+Read the summary in any of three ways:
+
+- `uv run python -m app.usage_report --days 7` prints a table per day (add `--json` for the raw summary);
+- `GET /usage/summary?days=7` with `Authorization: Bearer <USAGE_API_TOKEN>` returns the same JSON, plus
+  the budget and today's spend (the endpoint answers 404 while `USAGE_API_TOKEN` is unset);
+- a user sends `/usage` in the chat to see their own tokens today and what is left of their daily limit.
+
+Limits keep spend bounded (0 turns one off):
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `LLM_MAX_OUTPUT_TOKENS` | 4096 | Cap on one model response, thinking included |
+| `TURN_MAX_MODEL_REQUESTS` | 6 | Model calls for one user message |
+| `TURN_MAX_TOKENS` | 100000 | Tokens for one user message, all its model calls together |
+| `USER_DAILY_MAX_TOKENS` | 1000000 | Tokens per user per UTC day |
+| `DAILY_MAX_COST_USD` | 20 | Estimated spend per UTC day, all users together |
+
+A turn that hits a per-turn limit ends with a short apology that asks the user to narrow the question. Once a
+daily limit is reached, the assistant answers without calling the model until 00:00 UTC. A turn never gets
+more tokens than are left of the user's day, so the user limit is overshot by at most one model response; the
+lab-wide cost limit is checked when a turn starts, so turns running at that moment can pass it by one turn
+each. The cost is an estimate from `PRICE_*_PER_MTOK` (defaults: Claude Haiku 5.5 for prompts up to 100K
+tokens); check it against the provider's bill.
+
+With Claude, `LLM_EFFORT` (default `low`, suited to chat) sets how much the model thinks, and
+`LLM_PROMPT_CACHE` (default on) caches the tool definitions and the conversation, so the later model calls of
+a turn read most of their input from the cache at a tenth of the price.
+
 ## WebSocket protocol
 
 The first frame must be `auth`, within 10 seconds. The token is the user's LabMango access token. The
@@ -43,7 +119,7 @@ accepted.
 
 | Direction | Frame | Notes |
 | --- | --- | --- |
-| → | `{"type": "user_message", "text": "..."}` | `/menu` restarts the conversation, `/exit` deletes it |
+| → | `{"type": "user_message", "text": "..."}` | `/menu` restarts the conversation, `/exit` deletes it, `/usage` shows the user's tokens today |
 | → | `ping` / `pong` | Keep-alive. The server pings every 15 s and closes after 35 s of silence |
 | ← | `auth_success` `{session_id}` | Followed by a greeting, or by the last answer when reconnecting |
 | ← | `auth_error` `{message, error_code}` | `INVALID_AUTH_FORMAT`, `AUTH_TIMEOUT`, `INVALID_TOKEN`, `TOKEN_EXPIRED`, `UPSTREAM_UNAVAILABLE`, `UPSTREAM_ERROR` |

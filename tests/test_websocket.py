@@ -183,3 +183,42 @@ def test_sessions_are_per_user(make_app, api):
 def test_health(make_app):
     with make_app() as client:
         assert client.get("/health").json() == {"status": "ok", "session_store": True}
+
+
+def test_usage_summary_needs_its_token(api):
+    from pydantic import SecretStr
+
+    from app.conversation.usage import TurnRecord
+
+    def app_with(token):
+        settings = get_settings().model_copy(update={"USAGE_API_TOKEN": token})
+        services = Services(
+            settings=settings,
+            store=MemorySessionStore(),
+            model=Script().model,
+            client_factory=lambda t: LabMangoClient(API, t),
+        )
+        return services, TestClient(create_app(services))
+
+    _, client = app_with(None)
+    with client:
+        assert client.get("/usage/summary").status_code == 404
+
+    services, client = app_with(SecretStr("s3cret"))
+    with client:
+        assert client.get("/usage/summary").status_code == 401
+        wrong = {"Authorization": "Bearer nope"}
+        assert client.get("/usage/summary", headers=wrong).status_code == 401
+        client.portal.call(
+            services.meter.record,
+            TurnRecord(user_id=5, input_tokens=900, cost_usd=0.002),
+        )
+        ok = client.get(
+            "/usage/summary?days=2", headers={"Authorization": "Bearer s3cret"}
+        )
+        assert ok.status_code == 200
+        body = ok.json()
+        assert body["totals"]["turns"] == 1 and body["totals"]["total_tokens"] == 900
+        assert len(body["per_day"]) == 2
+        assert body["budget"]["spent_today_usd"] == 0.002
+        assert body["top_users"] == [{"user_id": 5, "tokens": 900}]

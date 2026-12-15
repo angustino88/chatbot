@@ -6,6 +6,7 @@ and leave a :class:`~app.assistant.actions.PendingAction` for the user to confir
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import logging
 from datetime import datetime, timedelta
@@ -17,6 +18,8 @@ from pydantic_ai import Agent, ModelRetry, RunContext
 from app.labmango.client import ApiError
 from app.labmango.models import Booking, BookingCheckResult
 
+from . import equipment as eq
+from . import resources
 from .actions import PendingAction
 from .clock import describe_time_zone, humanize_minutes
 from .deps import AssistantDeps, SessionExpired
@@ -26,6 +29,13 @@ logger = logging.getLogger(__name__)
 KNOWLEDGE_DIR = Path(__file__).parent / "knowledge"
 MAX_AVAILABILITY_WINDOW = timedelta(days=14)
 MAX_CHOICES = 6
+MAX_STATUS_MATCHES = 5
+MAX_STATUS_LIST = 20
+# Benches with a computer scanned when looking a computer, sample or license up by name.
+EQUIPMENT_SCAN_PAGES = 3
+EQUIPMENT_SCAN_PAGE_SIZE = 100
+MAX_EQUIPMENT_LIST = 15
+MAX_BREAKDOWN_ROWS = 30
 
 agent: Agent[AssistantDeps, str] = Agent(
     deps_type=AssistantDeps, output_type=str, retries=2
@@ -38,7 +48,8 @@ def instructions(ctx: RunContext[AssistantDeps]) -> str:
     now = clock.now()
     return f"""\
 You are the LabMango booking assistant. LabMango manages the lab's rooms, stations and benches. You help \
-{ctx.deps.user.name} find free benches, book them, and view, change or cancel their own bench bookings.
+{ctx.deps.user.name} find free benches, book them, view, change or cancel their own bench bookings, and \
+check the live status of the lab's benches and their computers and equipment.
 
 Current time: {now:%A %Y-%m-%d %H:%M} in {describe_time_zone(clock.tz)}. Read every date and time the user \
 gives in this time zone. Tools take and return local times as YYYY-MM-DDTHH:MM.
@@ -48,6 +59,9 @@ Domain
 to a lab project, and has a short reason.
 - A booking has a code (shown to users), a status (reserved, in progress, completed, cancelled, expired) and \
 an approval status (pending, approved, rejected). Long bookings need a lab coordinator's approval.
+- A bench has separate states; never merge them: lifecycle (planned, in service, retired), condition \
+(operational, in maintenance, out of service), whether it is booked right now, and the live activity of its \
+computer (free, active = a session is open, inactive, offline, maintaining).
 
 How to work
 1. Use tools for every fact about benches, availability, bookings, projects and rules. Never invent bench \
@@ -66,7 +80,28 @@ propose it again.
 6. To change or cancel, identify the booking first with list_my_bookings or get_booking_by_code. Ask which \
 one when several match.
 7. Answer questions about booking rules with get_booking_rules and read_lab_guidelines.
-8. For requests outside lab benches, bookings and lab rules, say briefly what you can help with.
+8. Status questions ("is bench X working?", "is computer Y free?", "what is on bench Z?"): use \
+check_resource_status for a named bench, computer, sample or license, resource_details for its equipment, \
+documentation and upcoming bookings, find_resources_by_status for lists ("which computers are offline?", \
+"free benches in Room 101"), and lab_overview for overall numbers. Status describes right now only; to \
+know whether a bench can be booked for a period, use find_available_benches. Relay each result's summary; \
+never name who else is using or has booked a bench.
+9. Equipment inventory questions from lab coordinators ("how many oscilloscopes are there?", "where is \
+SN 12345?", "which units are overdue for calibration?", "count spectrum analyzers by product model"): use \
+find_equipment to find units with their properties and location, and count_equipment for totals and \
+breakdowns. Put model numbers, manufacturer, kind, serial numbers and names in search. These tools are for \
+lab coordinators and administrators; if the backend refuses, say the user's role cannot read the equipment \
+inventory. Always state the total, and say when only part of a list is shown.
+   To set up a bench ("what can I put on RF Bench 7?", "is there a free scope for bench 3?"), use \
+equipment_for_bench_setup. The backend already applies the assignment rules and sorts by nearness; relay \
+its result, mention warnings, and do not filter it yourself. You cannot assign equipment; the user does \
+that in LabMango.
+   Setup templates list the equipment a kind of set-up needs. For "can we set up X?", "check the RF \
+template for bench 7", "what is missing for template Y?", use check_setup_template (with the bench when \
+one is named); list_setup_templates shows which templates exist. Report each line's status, what is \
+missing, and where to take the ready units from; the backend has already matched and shared the units out.
+10. For requests outside lab benches, equipment, their status, bookings and lab rules, say briefly what you \
+can help with.
 
 Buttons: present_choices shows up to {MAX_CHOICES} buttons, and the user cannot type while they are \
 shown. Use it only for a short list of known options, and add an option such as "Something else" when the \
@@ -368,16 +403,523 @@ async def get_booking_by_code(
 
 @tool
 async def lab_overview(ctx: RunContext[AssistantDeps]) -> dict[str, Any]:
-    """How busy the lab is right now: bench counts, active bookings, utilisation and activity breakdown."""
+    """How busy the lab is right now: bench counts, active bookings, utilisation, and counts by lifecycle, condition and computer activity."""
     await ctx.deps.status("Checking the lab dashboard…")
     summary = await ctx.deps.client.dashboard_summary()
     return {
         "total_benches": summary.total_benches,
         "active_bookings": summary.active_bookings_count,
         "utilisation_percent": round(summary.utilization_rate, 1),
-        "activity": summary.activity_distribution,
+        "lifecycle": summary.lifecycle_distribution,
+        "computer_activity": summary.activity_distribution,
         "condition": summary.condition_distribution,
         "your_favorite_benches": summary.favorited_benches_count,
+    }
+
+
+# Resource status tools ----------------------------------------------------------
+
+
+async def _room_id(ctx: RunContext[AssistantDeps], room: str) -> int | dict[str, Any]:
+    """The id of the room named ``room``, or an error result listing the rooms."""
+    rooms = await ctx.deps.rooms()
+    wanted = room.strip().casefold()
+    exact = [r for r in rooms if r.name.casefold() == wanted]
+    partial = exact or [r for r in rooms if wanted in r.name.casefold()]
+    if len(partial) == 1:
+        return partial[0].id
+    names = [r.name for r in (partial or rooms)][:30]
+    return {
+        "error": f"No single room matches {room!r}. Ask the user which room they mean.",
+        "rooms": names,
+    }
+
+
+@tool
+async def check_resource_status(
+    ctx: RunContext[AssistantDeps], name: str
+) -> dict[str, Any]:
+    """Live status of a bench by its name or SKU, or of the bench holding a named computer, sample or license: in service or not, working or under maintenance, booked right now, computer activity.
+
+    Args:
+        name: The bench, computer, sample or license name or SKU as the user gave it.
+    """
+    text = name.strip()
+    if not text:
+        raise ModelRetry("Give the name of the bench or computer.")
+    await ctx.deps.status("Checking the status…")
+    client, clock, user_id = ctx.deps.client, ctx.deps.clock, ctx.deps.user.id
+    page = await client.dashboard_benches(q=text, page_size=MAX_STATUS_MATCHES)
+    matches, total = list(page.items), page.count
+    if not matches:
+        # The backend search covers benches, locations and hosts, not equipment names: look through
+        # the benches with a computer, a bounded number of pages.
+        for number in range(1, EQUIPMENT_SCAN_PAGES + 1):
+            scan = await client.dashboard_benches(
+                has_computing=True, page=number, page_size=EQUIPMENT_SCAN_PAGE_SIZE
+            )
+            matches.extend(
+                b for b in scan.items if resources.matches_equipment(b, text)
+            )
+            if number * EQUIPMENT_SCAN_PAGE_SIZE >= scan.count:
+                break
+        total = len(matches)
+    if not matches:
+        return {
+            "matches": [],
+            "note": f"Nothing named {text!r} was found. Ask for the exact bench or computer name, "
+            "or use find_resources_by_status to list benches.",
+        }
+    return {
+        "matches": [
+            resources.status_view(b, clock, user_id)
+            for b in matches[:MAX_STATUS_MATCHES]
+        ],
+        "more_match": total > MAX_STATUS_MATCHES,
+    }
+
+
+@tool
+async def resource_details(
+    ctx: RunContext[AssistantDeps], bench_id: int
+) -> dict[str, Any]:
+    """Full status of one bench: its states, equipment and their activity, licenses, samples, documentation and upcoming bookings.
+
+    Args:
+        bench_id: The bench's id from check_resource_status, find_resources_by_status or find_available_benches.
+    """
+    await ctx.deps.status("Loading the bench details…")
+    bench = await ctx.deps.client.dashboard_bench(bench_id)
+    return resources.detail_view(bench, ctx.deps.clock, ctx.deps.user.id)
+
+
+@tool
+async def find_resources_by_status(
+    ctx: RunContext[AssistantDeps],
+    computer_status: Literal["free", "active", "inactive", "offline", "maintaining"]
+    | None = None,
+    condition: Literal["operational", "in_maintenance", "out_of_service"] | None = None,
+    booked_now: bool | None = None,
+    has_computer: bool | None = None,
+    room: str | None = None,
+    search: str | None = None,
+    favorites_only: bool = False,
+    include_not_in_service: bool = False,
+) -> dict[str, Any]:
+    """List benches by their current status, e.g. offline computers, benches under maintenance, unbooked benches in a room, the user's favourites.
+
+    Args:
+        computer_status: Live activity of the bench's computer.
+        condition: Whether the bench works.
+        booked_now: True for benches booked right now, False for benches not booked right now.
+        has_computer: True for benches with a computer, False for benches without one.
+        room: Room name as the user gave it.
+        search: Text in the bench name, SKU, group or location.
+        favorites_only: Only the user's favourite benches.
+        include_not_in_service: Also list planned and retired benches.
+    """
+    location = None
+    if room and room.strip():
+        found = await _room_id(ctx, room)
+        if isinstance(found, dict):
+            return found
+        location = found
+    await ctx.deps.status("Checking bench status…")
+    page = await ctx.deps.client.dashboard_benches(
+        q=search,
+        activity_status=computer_status,
+        condition=condition,
+        lifecycle_status=None if include_not_in_service else "in_service",
+        has_computing=has_computer,
+        is_booked=booked_now,
+        is_favorite=True if favorites_only else None,
+        location=location,
+        page_size=MAX_STATUS_LIST,
+    )
+    clock, user_id = ctx.deps.clock, ctx.deps.user.id
+    benches = [
+        {
+            key: value
+            for key, value in resources.status_view(b, clock, user_id).items()
+            if key in {"bench_id", "bench", "location", "free_right_now", "summary"}
+        }
+        for b in page.items
+    ]
+    answer: dict[str, Any] = {"total": page.count, "benches": benches}
+    if page.count > len(benches):
+        answer["note"] = f"Only the first {len(benches)} of {page.count} are listed."
+    return answer
+
+
+@tool
+async def list_rooms(ctx: RunContext[AssistantDeps]) -> dict[str, Any]:
+    """The lab's rooms."""
+    return {"rooms": [r.name for r in await ctx.deps.rooms()]}
+
+
+# Equipment inventory tools (lab coordinators and administrators) -------------------
+
+
+async def _category_id(
+    ctx: RunContext[AssistantDeps], category: str
+) -> int | dict[str, Any]:
+    """The id of the equipment category named ``category``, or an error result listing them."""
+    if "equipment_categories" not in ctx.deps.cache:
+        rows, _ = await ctx.deps.client.equipment_facets("category")
+        ctx.deps.cache["equipment_categories"] = [r.value for r in rows if r.value]
+    categories = ctx.deps.cache["equipment_categories"]
+    wanted = category.strip().casefold()
+    exact = [c for c in categories if c.name.casefold() == wanted]
+    found = exact or [c for c in categories if wanted in c.name.casefold()]
+    if len(found) == 1:
+        return found[0].id
+    return {
+        "error": f"No single equipment category matches {category!r}. Use one of these, or put the "
+        "word in search instead (it matches kind, manufacturer, product model, name, SKU and serial).",
+        "categories": [c.name for c in (found or categories)][:40],
+    }
+
+
+async def _equipment_filters(
+    ctx: RunContext[AssistantDeps],
+    *,
+    search: str | None,
+    category: str | None,
+    status: list[str] | None,
+    condition: str | None,
+    lifecycle: str | None,
+    on_loan: bool | None,
+    loan_overdue: bool | None,
+    assigned_to_bench: bool | None,
+) -> dict[str, Any]:
+    filters: dict[str, Any] = {
+        "q": search.strip() if search and search.strip() else None,
+        "status": list(status or []),
+        "condition": condition,
+        "lifecycle_state": lifecycle,
+        "on_loan": on_loan,
+        "loan_overdue": loan_overdue,
+        "assigned": assigned_to_bench,
+    }
+    if category and category.strip():
+        found = await _category_id(ctx, category)
+        if isinstance(found, dict):
+            return found
+        filters["category"] = found
+    return filters
+
+
+EquipmentCondition = Literal["operational", "in_maintenance", "out_of_service"]
+EquipmentLifecycle = Literal[
+    "planned", "in_service", "transferred_out", "retired", "lost"
+]
+
+
+@tool
+async def find_equipment(
+    ctx: RunContext[AssistantDeps],
+    search: str | None = None,
+    category: str | None = None,
+    status: list[eq.EquipmentStatus] | None = None,
+    condition: EquipmentCondition | None = None,
+    lifecycle: EquipmentLifecycle | None = None,
+    on_loan: bool | None = None,
+    loan_overdue: bool | None = None,
+    assigned_to_bench: bool | None = None,
+) -> dict[str, Any]:
+    """Find equipment units and show their properties: status, lifecycle, condition, category, kind, type, manufacturer, product model, serial number, where it is, loan, calibration, warranty, owner. Also answers "where is X".
+
+    Args:
+        search: Text in the name, SKU, serial number, old label, kind, manufacturer or product model.
+        category: Equipment category name, e.g. "Computing".
+        status: Computed status; several values mean any of them.
+        condition: Whether the unit works.
+        lifecycle: Whether the lab owns and runs the unit.
+        on_loan: True for units lent out now, False for units not lent out.
+        loan_overdue: True for units whose loan is past due.
+        assigned_to_bench: True for units assigned to a bench, False for unassigned units.
+    """
+    filters = await _equipment_filters(
+        ctx,
+        search=search,
+        category=category,
+        status=status,
+        condition=condition,
+        lifecycle=lifecycle,
+        on_loan=on_loan,
+        loan_overdue=loan_overdue,
+        assigned_to_bench=assigned_to_bench,
+    )
+    if "error" in filters:
+        return filters
+    await ctx.deps.status("Searching the equipment inventory…")
+    page = await ctx.deps.client.list_equipment(page_size=MAX_EQUIPMENT_LIST, **filters)
+    answer: dict[str, Any] = {
+        "total": page.count,
+        "equipment": [eq.equipment_view(item, ctx.deps.clock) for item in page.items],
+    }
+    if page.count > len(page.items):
+        answer["note"] = (
+            f"Only the first {len(page.items)} of {page.count} are listed. Use count_equipment for "
+            "a breakdown, or narrow the search."
+        )
+    if not page.items:
+        answer["note"] = (
+            "No equipment matches. Try fewer filters or a shorter search text."
+        )
+    return answer
+
+
+@tool
+async def count_equipment(
+    ctx: RunContext[AssistantDeps],
+    group_by: eq.GroupBy | None = None,
+    search: str | None = None,
+    category: str | None = None,
+    status: list[eq.EquipmentStatus] | None = None,
+    condition: EquipmentCondition | None = None,
+    lifecycle: EquipmentLifecycle | None = None,
+    on_loan: bool | None = None,
+    loan_overdue: bool | None = None,
+    assigned_to_bench: bool | None = None,
+) -> dict[str, Any]:
+    """Count equipment units matching the filters, optionally broken down by status, category, kind, type, manufacturer, product model, department or group.
+
+    Args:
+        group_by: Breakdown to return with the total; leave empty for the total only.
+        search: Text in the name, SKU, serial number, old label, kind, manufacturer or product model.
+        category: Equipment category name.
+        status: Computed status; several values mean any of them.
+        condition: Whether the unit works.
+        lifecycle: Whether the lab owns and runs the unit.
+        on_loan: True for units lent out now.
+        loan_overdue: True for units whose loan is past due.
+        assigned_to_bench: True for units assigned to a bench, False for unassigned units.
+    """
+    filters = await _equipment_filters(
+        ctx,
+        search=search,
+        category=category,
+        status=status,
+        condition=condition,
+        lifecycle=lifecycle,
+        on_loan=on_loan,
+        loan_overdue=loan_overdue,
+        assigned_to_bench=assigned_to_bench,
+    )
+    if "error" in filters:
+        return filters
+    await ctx.deps.status("Counting equipment…")
+    client = ctx.deps.client
+    total = (await client.list_equipment(page_size=1, **filters)).count
+    answer: dict[str, Any] = {"total": total}
+    if group_by is None or total == 0:
+        return answer
+
+    if group_by == "status":
+        wanted = filters.get("status") or list(eq.EQUIPMENT_STATUSES)
+        others = {k: v for k, v in filters.items() if k != "status"}
+        pages = await asyncio.gather(
+            *(client.list_equipment(page_size=1, **others, status=[s]) for s in wanted)
+        )
+        breakdown = [
+            {"status": s.replace("_", " "), "count": p.count}
+            for s, p in zip(wanted, pages)
+            if p.count
+        ]
+    else:
+        rows, distinct = await client.equipment_facets(
+            eq.FACET_DIMENSIONS[group_by], **filters
+        )
+        breakdown = [
+            {
+                group_by: row.value.name if row.value else "(not set)",
+                "count": row.equipment_count,
+            }
+            for row in rows
+            if row.equipment_count
+        ]
+        if distinct > len(rows):
+            answer["note"] = f"Only {len(rows)} of {distinct} values were counted."
+    breakdown.sort(key=lambda row: -row["count"])
+    answer["breakdown"] = breakdown[:MAX_BREAKDOWN_ROWS]
+    if len(breakdown) > MAX_BREAKDOWN_ROWS:
+        answer["note"] = (
+            f"The {MAX_BREAKDOWN_ROWS} largest of {len(breakdown)} groups are shown."
+        )
+    return answer
+
+
+@tool
+async def equipment_for_bench_setup(
+    ctx: RunContext[AssistantDeps],
+    bench: str,
+    search: str | None = None,
+    category: str | None = None,
+    near: Literal["station", "room"] | None = None,
+    include_with_problems: bool = False,
+) -> dict[str, Any]:
+    """Equipment that can be set up on a bench right now, closest first: in service, placeable on a bench, not on loan and not on another bench. Problem units (broken, maintenance, calibration overdue, reserved) only with include_with_problems, each with warnings.
+
+    Args:
+        bench: The bench's name or SKU as the user gave it.
+        search: Text in the unit's name, SKU, serial, kind, manufacturer or product model, e.g. "oscilloscope".
+        category: Equipment category name.
+        near: "station" for units at the bench's station, "room" for units in its room.
+        include_with_problems: Also list units with a soft problem, with warnings.
+    """
+    target = await _bench_by_name(ctx, bench)
+    if isinstance(target, dict):
+        return target
+    categories: list[int] | None = None
+    if category and category.strip():
+        found = await _category_id(ctx, category)
+        if isinstance(found, dict):
+            return found
+        categories = [found]
+    await ctx.deps.status("Finding equipment for the bench…")
+    result = await ctx.deps.client.bench_equipment_candidates(
+        target.id,
+        readiness="all" if include_with_problems else "ready",
+        near=near,
+        q=search.strip() if search and search.strip() else None,
+        category=categories,
+        page_size=MAX_EQUIPMENT_LIST,
+    )
+    answer: dict[str, Any] = {
+        "bench": target.name,
+        "bench_location": resources.where(target),
+        "total": result.count,
+        "equipment": [eq.candidate_view(item, ctx.deps.clock) for item in result.items],
+    }
+    if result.count > len(result.items):
+        answer["note"] = (
+            f"The {len(result.items)} closest of {result.count} are listed. Narrow with search, "
+            "category or near."
+        )
+    elif not result.items:
+        answer["note"] = "Nothing can be set up with these filters." + (
+            ""
+            if include_with_problems
+            else " Units with problems were left out; include_with_problems lists them."
+        )
+    return answer
+
+
+async def _bench_by_name(ctx: RunContext[AssistantDeps], bench: str) -> Any:
+    """The single bench named ``bench`` (exact name or SKU wins), or an error result."""
+    page = await ctx.deps.client.dashboard_benches(q=bench.strip(), page_size=5)
+    wanted = bench.strip().casefold()
+    exact = [b for b in page.items if wanted in {b.name.casefold(), b.sku.casefold()}]
+    benches = exact or page.items
+    if not benches:
+        return {"error": f"No bench matches {bench!r}. Ask for the bench name."}
+    if len(benches) > 1:
+        return {
+            "error": "Several benches match. Ask the user which one.",
+            "benches": [b.name for b in benches],
+        }
+    return benches[0]
+
+
+@tool
+async def list_setup_templates(
+    ctx: RunContext[AssistantDeps], search: str | None = None
+) -> dict[str, Any]:
+    """Bench setup templates (the equipment each kind of set-up needs), with their lines.
+
+    Args:
+        search: Part of the template name; leave empty to list all.
+    """
+    templates, total = await ctx.deps.client.setup_templates(
+        q=search.strip() if search else None
+    )
+    return {
+        "total": total,
+        "templates": [
+            {
+                "name": t.name,
+                "description": t.description or None,
+                "bench_type": t.bench_type.name if t.bench_type else None,
+                "needs": [
+                    f"{i.quantity} × {i.label or i.criteria}"
+                    + (" (optional)" if i.is_optional else "")
+                    for i in t.items
+                ],
+            }
+            for t in templates
+        ],
+    }
+
+
+@tool
+async def check_setup_template(
+    ctx: RunContext[AssistantDeps], template: str, bench: str | None = None
+) -> dict[str, Any]:
+    """Check a setup template against the inventory, and against a bench when one is named: per line, what is already on the bench, which ready units to add (closest first), which have problems, and what is missing.
+
+    Args:
+        template: The template name as the user gave it.
+        bench: The bench's name or SKU, if the user named one.
+    """
+    templates, _ = await ctx.deps.client.setup_templates(
+        q=template.strip(), page_size=10
+    )
+    wanted = template.strip().casefold()
+    exact = [t for t in templates if t.name.casefold() == wanted]
+    found = exact or templates
+    if not found:
+        return {
+            "error": f"No setup template matches {template!r}. Use list_setup_templates to see them."
+        }
+    if len(found) > 1:
+        return {
+            "error": "Several templates match. Ask the user which one.",
+            "templates": [t.name for t in found],
+        }
+    bench_id = None
+    if bench and bench.strip():
+        target = await _bench_by_name(ctx, bench)
+        if isinstance(target, dict):
+            return target
+        bench_id = target.id
+    await ctx.deps.status("Checking the inventory against the template…")
+    result = await ctx.deps.client.check_setup_template(found[0].id, bench_id=bench_id)
+    clock = ctx.deps.clock
+    lines = []
+    for line in result.lines:
+        entry: dict[str, Any] = {
+            "need": f"{line.item.quantity} × {line.item.label or line.item.criteria}",
+            "optional": line.item.is_optional,
+            "status": {
+                "on_bench": "already on the bench",
+                "available": "available",
+                "short": "short",
+            }.get(line.status, line.status),
+            "missing": line.missing,
+        }
+        if line.on_bench:
+            entry["already_on_bench"] = [u.name or u.sku for u in line.on_bench]
+        if line.ready:
+            entry["take"] = [eq.candidate_view(u, clock) for u in line.ready]
+        entry["ready_in_inventory"] = line.ready_count
+        if line.with_problems_count:
+            entry["with_problems"] = {
+                "count": line.with_problems_count,
+                "examples": [
+                    {
+                        "name": u.name or u.sku,
+                        "problems": [w.message for w in u.warnings],
+                    }
+                    for u in line.with_problems
+                ],
+            }
+        lines.append(entry)
+    return {
+        "template": result.template.name,
+        "bench": result.bench.name if result.bench else None,
+        "can_be_set_up": result.is_ready,
+        "lines": lines,
     }
 
 

@@ -180,3 +180,257 @@ class DashboardSummary(_Model):
     condition_distribution: dict[str, int] = Field(default_factory=dict)
     activity_distribution: dict[str, int] = Field(default_factory=dict)
     utilization_rate: float = 0.0
+
+
+# Resource status (operational dashboard) ------------------------------------------
+#
+# ``GET /labs/dashboard`` and ``GET /labs/dashboard/benches/{id}`` are readable by every Labs role. Lifecycle,
+# condition, booking and live computer activity are separate states; they are kept apart here as well.
+
+
+class DashboardLocation(_Model):
+    station: NamedRef | None = None
+    room: NamedRef | None = None
+    building: NamedRef | None = None
+    slot_label: str | None = None
+
+
+class DashboardBooking(_Model):
+    id: int
+    booking_code: str
+    starts_at: datetime
+    ends_at: datetime
+    status: str
+    user: UserRef | None = None
+
+
+class DashboardComputing(_Model):
+    id: int
+    sku: str = ""
+    name: str = ""
+    activity_status: str
+    status_started_at: datetime | None = None
+    last_agent_report_at: datetime | None = None
+    is_stale: bool | None = None
+
+
+class EquipmentRef(_Model):
+    id: int
+    sku: str = ""
+    name: str = ""
+
+
+class DashboardEquipmentActivity(_Model):
+    status: str
+    last_agent_report_at: datetime | None = None
+    is_stale: bool | None = None
+
+
+class DashboardEquipmentItem(_Model):
+    id: int
+    sku: str = ""
+    name: str = ""
+    role: str = ""
+    computing_activity: DashboardEquipmentActivity | None = None
+    licenses: list[EquipmentRef] = Field(default_factory=list)
+
+
+class DashboardEquipmentGroup(_Model):
+    id: int | None = None
+    name: str
+    equipment: list[DashboardEquipmentItem] = Field(default_factory=list)
+
+
+class DashboardBench(_Model):
+    id: int
+    sku: str = ""
+    name: str
+    lifecycle_status: Choice
+    condition: Choice
+    bench_group: NamedRef | None = None
+    bench_type: NamedRef | None = None
+    location: DashboardLocation | None = None
+    is_favorite: bool = False
+    current_booking: DashboardBooking | None = None
+    computing: DashboardComputing | None = None
+    samples: list[EquipmentRef] = Field(default_factory=list)
+    licenses: list[EquipmentRef] = Field(default_factory=list)
+    assigned_equipment_count: int = 0
+
+
+class DashboardBenchDetail(DashboardBench):
+    description: str = ""
+    documentation_url: str = ""
+    criticality: str = ""
+    equipment_by_category: list[DashboardEquipmentGroup] = Field(default_factory=list)
+    upcoming_bookings: list[DashboardBooking] = Field(default_factory=list)
+
+
+class DashboardBenchPage(_Model):
+    items: list[DashboardBench]
+    count: int
+
+
+# Equipment inventory (lab operators: coordinators and administrators) -------------
+
+
+class EquipmentPlacement(_Model):
+    target_type: Choice | None = None
+    bench: NamedRef | None = None
+    station: NamedRef | None = None
+    room: NamedRef | None = None
+    location_note: str = ""
+    storage_compartment: str = ""
+    rack_unit: int | None = None
+    rack_face: str = ""
+    placed_at: datetime | None = None
+
+
+class EquipmentLoan(_Model):
+    borrower: UserRef | None = None
+    borrower_name: str = ""
+    purpose: str = ""
+    handed_over_at: datetime | None = None
+    due_at: datetime | None = None
+    is_overdue: bool = False
+    returned_at: datetime | None = None
+
+
+class EquipmentComputingProfile(_Model):
+    hostname: str = ""
+    ip_address: str | None = None
+    os_name: str = ""
+
+
+class Equipment(_Model):
+    id: int
+    sku: str = ""
+    name: str = ""
+    category: NamedRef | None = None
+    kind: NamedRef | None = None
+    type: NamedRef | None = None
+    manufacturer: NamedRef | None = None
+    product_model: NamedRef | None = None
+    serial_number: str = ""
+    log_label: str = ""
+    owner: UserRef | None = None
+    department: NamedRef | None = None
+    group: NamedRef | None = None
+    placement: EquipmentPlacement | None = None
+    loan: EquipmentLoan | None = None
+    firmware_version: str = ""
+    warranty_end_date: date | None = None
+    is_calibration_required: bool = False
+    last_calibrated_at: datetime | None = None
+    next_calibration_due_at: datetime | None = None
+    is_calibration_overdue: bool = False
+    replacement_date: date | None = None
+    display_status: Choice | None = None
+    lifecycle_state: Choice
+    condition: Choice
+    computing: EquipmentComputingProfile | None = None
+
+
+class EquipmentPage(_Model):
+    items: list[Equipment]
+    count: int
+
+
+class FacetCount(_Model):
+    """One value of a dimension and how many units have it; ``value`` is None for "not set"."""
+
+    value: NamedRef | None = None
+    equipment_count: int
+
+
+class StatusCount(_Model):
+    status: Choice
+    resource_count: int
+
+
+class EquipmentStatusSummary(_Model):
+    total_count: int
+    unknown_status_count: int = 0
+    statuses: list[StatusCount] = Field(default_factory=list)
+
+
+# Bench setup candidates (lab operators) ---------------------------------------------
+
+
+class CandidateRestingPlace(_Model):
+    station: NamedRef | None = None
+    room: NamedRef | None = None
+    location_note: str = ""
+
+
+class CandidateWarning(_Model):
+    code: str
+    message: str
+
+
+class BenchEquipmentCandidate(_Model):
+    """A unit the backend would assign to the bench now (``GET /labs/benches/{id}/equipment-candidates``)."""
+
+    id: int
+    sku: str = ""
+    name: str = ""
+    category: NamedRef | None = None
+    kind: NamedRef | None = None
+    type: NamedRef | None = None
+    manufacturer: NamedRef | None = None
+    product_model: NamedRef | None = None
+    serial_number: str = ""
+    display_status: Choice | None = None
+    proximity: Choice
+    resting_place: CandidateRestingPlace | None = None
+    reservation_starts_at: datetime | None = None
+    warnings: list[CandidateWarning] = Field(default_factory=list)
+
+
+class BenchEquipmentCandidatePage(_Model):
+    items: list[BenchEquipmentCandidate]
+    count: int
+
+
+# Bench setup templates (lab operators) ----------------------------------------------
+
+
+class SetupTemplateItem(_Model):
+    id: int
+    label: str = ""
+    quantity: int
+    is_optional: bool = False
+    criteria: str = ""
+
+
+class SetupTemplate(_Model):
+    id: int
+    name: str
+    description: str = ""
+    bench_type: NamedRef | None = None
+    is_active: bool = True
+    items: list[SetupTemplateItem] = Field(default_factory=list)
+
+
+class SetupUnit(_Model):
+    id: int
+    sku: str = ""
+    name: str = ""
+
+
+class SetupLineCheck(_Model):
+    item: SetupTemplateItem
+    status: str
+    missing: int
+    on_bench: list[SetupUnit] = Field(default_factory=list)
+    ready: list[BenchEquipmentCandidate] = Field(default_factory=list)
+    ready_count: int = 0
+    with_problems: list[BenchEquipmentCandidate] = Field(default_factory=list)
+    with_problems_count: int = 0
+
+
+class SetupCheck(_Model):
+    template: NamedRef
+    bench: NamedRef | None = None
+    is_ready: bool
+    lines: list[SetupLineCheck]

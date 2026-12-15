@@ -2,20 +2,19 @@
 
 from __future__ import annotations
 
+import hmac
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from functools import partial
 
-import httpx
-from fastapi import FastAPI, Request, WebSocket
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket
 from fastapi.responses import JSONResponse
-from openai import AsyncOpenAI
-from pydantic_ai.models.openai import OpenAIChatModel
-from pydantic_ai.providers.openai import OpenAIProvider
 from redis.asyncio import Redis
 
+from app.assistant.llm import build_chat_model
 from app.conversation.store import RedisSessionStore
+from app.conversation.usage import RedisCounters, UsageMeter
 from app.labmango.client import LabMangoClient
 from app.settings import Settings, get_settings
 from app.transport.services import Services
@@ -28,19 +27,7 @@ logger = logging.getLogger(__name__)
 
 
 def build_services(settings: Settings) -> Services:
-    llm_http = httpx.AsyncClient(
-        proxy=settings.PROXY_URL or None,
-        timeout=httpx.Timeout(settings.LLM_TIMEOUT_SECONDS, connect=5.0),
-    )
-    openai_client = AsyncOpenAI(
-        base_url=settings.LLM_BASE_URL,
-        api_key=settings.LLM_API_KEY.get_secret_value(),
-        http_client=llm_http,
-        max_retries=1,
-    )
-    model = OpenAIChatModel(
-        settings.MODEL_NAME, provider=OpenAIProvider(openai_client=openai_client)
-    )
+    chat = build_chat_model(settings)
 
     # Compose sets REDIS_PASSWORD="" for the bundled Redis: send AUTH only when a password is set.
     password = (
@@ -64,9 +51,13 @@ def build_services(settings: Settings) -> Services:
     return Services(
         settings=settings,
         store=store,
-        model=model,
+        model=chat.model,
+        model_settings=chat.settings,
+        meter=UsageMeter(
+            RedisCounters(redis), retention_days=settings.USAGE_RETENTION_DAYS
+        ),
         client_factory=client_factory,
-        closers=[store.aclose, llm_http.aclose],
+        closers=[store.aclose, *chat.closers],
     )
 
 
@@ -88,6 +79,34 @@ def create_app(services: Services | None = None) -> FastAPI:
             {"status": "ok" if store_ok else "degraded", "session_store": store_ok},
             status_code=200 if store_ok else 503,
         )
+
+    @app.get("/usage/summary")
+    async def usage_summary(
+        request: Request, days: int = Query(default=7, ge=1, le=90)
+    ) -> JSONResponse:
+        """Token usage and estimated cost per day. Needs ``Authorization: Bearer <USAGE_API_TOKEN>``."""
+        services = request.app.state.services
+        expected = services.settings.USAGE_API_TOKEN
+        if expected is None:
+            raise HTTPException(status_code=404)
+        given = request.headers.get("authorization", "").removeprefix("Bearer ")
+        if not hmac.compare_digest(
+            given.encode(), expected.get_secret_value().encode()
+        ):
+            raise HTTPException(status_code=401)
+        summary = await services.meter.summary(days)
+        budget = services.budget
+        summary["budget"] = {
+            "turn_max_model_requests": budget.turn_requests,
+            "turn_max_tokens": budget.turn_tokens,
+            "user_daily_max_tokens": budget.user_daily_tokens,
+            "daily_max_cost_usd": budget.daily_cost_usd,
+            "spent_today_usd": round(
+                (await services.meter.everyone_today()).cost_usd, 4
+            ),
+        }
+        summary["model"] = services.settings.MODEL_NAME
+        return JSONResponse(summary)
 
     @app.websocket("/ws/booking")
     async def booking(websocket: WebSocket) -> None:

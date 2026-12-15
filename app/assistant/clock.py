@@ -62,6 +62,10 @@ class Clock:
             label += f" {local.year}"
         return label
 
+    def moment(self, value: datetime) -> str:
+        """``Today 14:05`` or ``Mon 15 Dec 22:00``."""
+        return f"{self.day(value)} {self.local(value):%H:%M}"
+
     def span(self, starts_at: datetime, ends_at: datetime) -> str:
         """``Tomorrow 14:00–16:00`` or ``Mon 15 Dec 22:00 – Tue 16 Dec 02:00``."""
         start, end = self.local(starts_at), self.local(ends_at)

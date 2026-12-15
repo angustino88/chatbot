@@ -16,14 +16,26 @@ import httpx
 
 from .models import (
     AvailabilityResult,
+    BenchEquipmentCandidate,
+    BenchEquipmentCandidatePage,
     Booking,
     BookingCheck,
     BookingPage,
     BookingPolicy,
     CurrentUser,
+    DashboardBench,
+    DashboardBenchDetail,
+    DashboardBenchPage,
     DashboardSummary,
+    Equipment,
+    EquipmentPage,
+    EquipmentStatusSummary,
+    FacetCount,
     LabProject,
+    NamedRef,
     ProjectOption,
+    SetupCheck,
+    SetupTemplate,
 )
 
 logger = logging.getLogger(__name__)
@@ -362,4 +374,179 @@ class LabMangoClient:
     async def dashboard_summary(self) -> DashboardSummary:
         return DashboardSummary.model_validate(
             await self._data("GET", "/labs/dashboard/summary")
+        )
+
+    async def dashboard_benches(
+        self,
+        *,
+        q: str | None = None,
+        activity_status: str | None = None,
+        condition: str | None = None,
+        lifecycle_status: str | None = None,
+        has_computing: bool | None = None,
+        is_booked: bool | None = None,
+        is_favorite: bool | None = None,
+        location: int | None = None,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> DashboardBenchPage:
+        """Benches with their live status: lifecycle, condition, current booking, computer activity."""
+        body = await self._request(
+            "GET",
+            "/labs/dashboard",
+            params={
+                "q": q or None,
+                "activity_status": activity_status,
+                "condition": condition,
+                "lifecycle_status": lifecycle_status,
+                "has_computing": _bool(has_computing)
+                if has_computing is not None
+                else None,
+                "is_booked": _bool(is_booked) if is_booked is not None else None,
+                "is_favorite": _bool(is_favorite) if is_favorite is not None else None,
+                "location": location,
+                "page": page,
+                "page_size": page_size,
+            },
+        )
+        items = [DashboardBench.model_validate(item) for item in body.get("data") or []]
+        count = (body.get("meta") or {}).get("pagination", {}).get("count", len(items))
+        return DashboardBenchPage(items=items, count=count)
+
+    async def dashboard_bench(self, bench_id: int) -> DashboardBenchDetail:
+        """One bench's status with its equipment and upcoming bookings."""
+        return DashboardBenchDetail.model_validate(
+            await self._data("GET", f"/labs/dashboard/benches/{bench_id}")
+        )
+
+    async def dashboard_rooms(self) -> list[NamedRef]:
+        data = await self._data(
+            "GET", "/labs/dashboard/rooms", params={"page_size": 100}
+        )
+        return [NamedRef.model_validate(item) for item in data or []]
+
+    # Equipment (lab operators) ----------------------------------------------------------
+
+    @staticmethod
+    def _equipment_filters(filters: dict[str, Any]) -> dict[str, Any]:
+        """Query parameters for the equipment filters: lists become comma-separated, booleans text."""
+        params: dict[str, Any] = {}
+        for key, value in filters.items():
+            if value is None or value == [] or value == "":
+                continue
+            if isinstance(value, bool):
+                params[key] = _bool(value)
+            elif isinstance(value, (list, tuple, set)):
+                params[key] = ",".join(map(str, value))
+            else:
+                params[key] = value
+        return params
+
+    async def list_equipment(
+        self,
+        *,
+        page: int = 1,
+        page_size: int = 20,
+        ordering: str = "name",
+        **filters: Any,
+    ) -> EquipmentPage:
+        """Equipment units. Filters: q, category, kind, type, manufacturer, product_model_id, status,
+        lifecycle_state, condition, assigned, on_loan, loan_overdue (see ``openapi/labs-equipment.yml``)."""
+        body = await self._request(
+            "GET",
+            "/labs/equipment",
+            params={
+                **self._equipment_filters(filters),
+                "ordering": ordering,
+                "page": page,
+                "page_size": page_size,
+            },
+        )
+        items = [Equipment.model_validate(item) for item in body.get("data") or []]
+        count = (body.get("meta") or {}).get("pagination", {}).get("count", len(items))
+        return EquipmentPage(items=items, count=count)
+
+    async def equipment_facets(
+        self, dimension: str, *, page_size: int = 100, **filters: Any
+    ) -> tuple[list[FacetCount], int]:
+        """Counts of units per value of ``dimension`` among the units matching ``filters``.
+
+        Returns the counts on the first page and the number of distinct values."""
+        body = await self._request(
+            "GET",
+            "/labs/equipment/facets",
+            params={
+                **self._equipment_filters(filters),
+                "dimension": dimension,
+                "page_size": page_size,
+            },
+        )
+        rows = [FacetCount.model_validate(item) for item in body.get("data") or []]
+        count = (body.get("meta") or {}).get("pagination", {}).get("count", len(rows))
+        return rows, count
+
+    async def equipment_status_summary(
+        self, *, category: int | None = None
+    ) -> EquipmentStatusSummary:
+        return EquipmentStatusSummary.model_validate(
+            await self._data(
+                "GET", "/labs/equipment/status-summary", params={"category": category}
+            )
+        )
+
+    async def bench_equipment_candidates(
+        self,
+        bench_id: int,
+        *,
+        readiness: Literal["ready", "all"] = "ready",
+        near: Literal["station", "room"] | None = None,
+        q: str | None = None,
+        category: list[int] | None = None,
+        page_size: int = 15,
+    ) -> BenchEquipmentCandidatePage:
+        """Units that can be set up on the bench now, closest first. The backend applies the
+        assignment rules; see ``core/labs/features/equipment/docs/bench-equipment-candidates.md``."""
+        body = await self._request(
+            "GET",
+            f"/labs/benches/{bench_id}/equipment-candidates",
+            params=self._equipment_filters(
+                {
+                    "readiness": readiness,
+                    "near": near,
+                    "q": q,
+                    "category": category,
+                    "page_size": page_size,
+                }
+            ),
+        )
+        items = [
+            BenchEquipmentCandidate.model_validate(i) for i in body.get("data") or []
+        ]
+        count = (body.get("meta") or {}).get("pagination", {}).get("count", len(items))
+        return BenchEquipmentCandidatePage(items=items, count=count)
+
+    async def setup_templates(
+        self, *, q: str | None = None, page_size: int = 20
+    ) -> tuple[list[SetupTemplate], int]:
+        """Active bench setup templates whose name contains ``q``, and how many there are."""
+        body = await self._request(
+            "GET",
+            "/labs/bench-setup-templates",
+            params={"q": q or None, "is_active": "true", "page_size": page_size},
+        )
+        items = [SetupTemplate.model_validate(item) for item in body.get("data") or []]
+        return items, (body.get("meta") or {}).get("pagination", {}).get(
+            "count", len(items)
+        )
+
+    async def check_setup_template(
+        self, template_id: int, *, bench_id: int | None = None
+    ) -> SetupCheck:
+        """Per line: on the bench, ready units to add (closest first), units with problems, what is missing."""
+        return SetupCheck.model_validate(
+            await self._data(
+                "GET",
+                f"/labs/bench-setup-templates/{template_id}/check",
+                params={"bench_id": bench_id},
+            )
         )

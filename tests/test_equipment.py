@@ -1,0 +1,263 @@
+"""Equipment inventory tools for lab coordinators, with a scripted model and a mocked LabMango API."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import httpx
+
+from tests.conftest import Script, choice, no_status, utc
+
+
+def unit(
+    *,
+    id: int = 301,
+    name: str = "Spectrum analyzer 1",
+    status: str = "available",
+    placement: dict[str, Any] | None = None,
+    loan: dict[str, Any] | None = None,
+    calibration: bool = False,
+) -> dict[str, Any]:
+    return {
+        "id": id,
+        "uid": "00000000-0000-0000-0000-000000000301",
+        "category": {"id": 2, "name": "Instruments"},
+        "kind": {"id": 5, "name": "Spectrum analyzer"},
+        "type": None,
+        "sku": f"EQ-{id}",
+        "name": name,
+        "image_url": None,
+        "manufacturer": {"id": 9, "name": "Keysight"},
+        "product_model": {"id": 11, "name": "N9020B"},
+        "serial_number": "MY12345",
+        "log_label": "",
+        "owner": None,
+        "department": {"id": 1, "name": "RF"},
+        "group": None,
+        "placement": placement,
+        "loan": loan,
+        "reservations": [],
+        "firmware_version": "",
+        "power_draw_w": None,
+        "weight_kg": None,
+        "warranty_end_date": "2031-06-30",
+        "is_calibration_required": calibration,
+        "last_calibrated_at": utc("2029-01-02T09:00") if calibration else None,
+        "next_calibration_due_at": utc("2030-01-01T09:00") if calibration else None,
+        "is_calibration_overdue": calibration,
+        "metadata": {},
+        "replacement_date": None,
+        "display_status": choice(status),
+        "lifecycle_state": choice("in_service"),
+        "condition": choice("operational"),
+        "acquisition_price": None,
+        "created_at": utc("2029-01-01T00:00"),
+        "updated_at": utc("2029-01-01T00:00"),
+        "computing": None,
+    }
+
+
+def page(*items: dict[str, Any], count: int | None = None) -> dict[str, Any]:
+    return {
+        "data": list(items),
+        "meta": {"pagination": {"count": len(items) if count is None else count}},
+    }
+
+
+PLACED_ON_BENCH = {
+    "id": 1,
+    "target_type": choice("bench"),
+    "bench": {
+        "id": 7,
+        "uid": "00000000-0000-0000-0000-000000000007",
+        "name": "RF Bench 7",
+    },
+    "station": None,
+    "room": None,
+    "location_note": "",
+    "role": "",
+    "position": 1,
+    "storage_compartment": "",
+    "rack_unit": None,
+    "rack_face": "",
+    "placed_at": utc("2029-05-01T10:00"),
+}
+
+
+async def test_find_equipment_shows_properties_and_location(make_conversation, api):
+    route = api.get("/labs/equipment").respond(
+        json=page(
+            unit(placement=PLACED_ON_BENCH),
+            unit(
+                id=302,
+                name="Spectrum analyzer 2",
+                status="borrowed",
+                calibration=True,
+                placement={
+                    **PLACED_ON_BENCH,
+                    "bench": None,
+                    "station": {"id": 3, "name": "Storage S1"},
+                    "storage_compartment": "Drawer 4",
+                },
+                loan={
+                    "id": 1,
+                    "batch_id": 1,
+                    "borrower": {"id": 8, "username": "carol", "display_name": "Carol"},
+                    "borrower_name": "",
+                    "purpose": "Field test",
+                    "handed_over_at": utc("2030-01-01T09:00"),
+                    "due_at": utc("2030-01-05T17:00"),
+                    "is_overdue": False,
+                    "returned_at": None,
+                },
+            ),
+            count=40,
+        )
+    )
+    script = Script(
+        ("tool", ("find_equipment", {"search": "N9020B"})),
+        ("text", "Found them."),
+    )
+    await make_conversation(script).handle("where are the N9020B analyzers?", no_status)
+
+    params = route.calls.last.request.url.params
+    assert params["q"] == "N9020B"
+    assert params["page_size"] == "15"
+    result = script.tool_returns()[0]
+    assert result["total"] == 40
+    assert "first 2 of 40" in result["note"]
+    first, second = result["equipment"]
+    assert first["location"] == "on bench RF Bench 7"
+    assert first["product_model"] == "N9020B"
+    assert first["manufacturer"] == "Keysight"
+    assert first["status"] == "Available"
+    assert first["serial_number"] == "MY12345"
+    assert "loan" not in first and "calibration" not in first
+    assert second["location"] == "at station Storage S1, compartment Drawer 4"
+    assert second["loan"]["borrower"] == "Carol"
+    assert second["loan"]["due"] == "Sat 5 Jan 2030 17:00"
+    assert second["calibration"]["overdue"] is True
+
+
+async def test_find_equipment_filters_and_category_name(make_conversation, api):
+    api.get("/labs/equipment/facets").respond(
+        json=page(
+            {"value": {"id": 2, "name": "Instruments"}, "equipment_count": 40},
+            {"value": {"id": 3, "name": "Computing"}, "equipment_count": 12},
+        )
+    )
+    route = api.get("/labs/equipment").respond(json=page())
+    script = Script(
+        (
+            "tool",
+            (
+                "find_equipment",
+                {
+                    "category": "instruments",
+                    "status": ["broken", "maintenance"],
+                    "loan_overdue": True,
+                },
+            ),
+        ),
+        ("text", "None."),
+    )
+    await make_conversation(script).handle("broken instruments?", no_status)
+    params = route.calls.last.request.url.params
+    assert params["category"] == "2"
+    assert params["status"] == "broken,maintenance"
+    assert params["loan_overdue"] == "true"
+    assert "q" not in params and "condition" not in params
+    assert "No equipment matches" in script.tool_returns()[0]["note"]
+
+
+async def test_unknown_category_lists_choices(make_conversation, api):
+    api.get("/labs/equipment/facets").respond(
+        json=page({"value": {"id": 2, "name": "Instruments"}, "equipment_count": 4})
+    )
+    route = api.get("/labs/equipment").respond(json=page())
+    script = Script(
+        ("tool", ("count_equipment", {"category": "Furniture"})),
+        ("text", "Which category?"),
+    )
+    await make_conversation(script).handle("how many chairs", no_status)
+    result = script.tool_returns()[0]
+    assert result["categories"] == ["Instruments"]
+    assert not route.called
+
+
+async def test_count_by_product_model(make_conversation, api):
+    api.get("/labs/equipment").respond(json=page(count=52))
+    facets = api.get("/labs/equipment/facets").respond(
+        json=page(
+            {"value": {"id": 11, "name": "N9020B"}, "equipment_count": 30},
+            {"value": None, "equipment_count": 2},
+            {"value": {"id": 12, "name": "N9010A"}, "equipment_count": 20},
+            {"value": {"id": 13, "name": "Old"}, "equipment_count": 0},
+        )
+    )
+    script = Script(
+        (
+            "tool",
+            ("count_equipment", {"group_by": "product_model", "search": "Keysight"}),
+        ),
+        ("text", "52 in total."),
+    )
+    await make_conversation(script).handle(
+        "how many Keysight units per model?", no_status
+    )
+    params = facets.calls.last.request.url.params
+    assert params["dimension"] == "product_model_id"
+    assert params["q"] == "Keysight"
+    result = script.tool_returns()[0]
+    assert result["total"] == 52
+    assert result["breakdown"] == [
+        {"product_model": "N9020B", "count": 30},
+        {"product_model": "N9010A", "count": 20},
+        {"product_model": "(not set)", "count": 2},
+    ]
+
+
+async def test_count_by_status_counts_each_status(make_conversation, api):
+    counts = {"available": 10, "in_use": 3, "broken": 1}
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        status = request.url.params.get("status")
+        assert request.url.params["q"] == "oscilloscope"
+        if status is None:
+            return httpx.Response(200, json=page(count=14))
+        return httpx.Response(200, json=page(count=counts.get(status, 0)))
+
+    api.get("/labs/equipment").mock(side_effect=respond)
+    script = Script(
+        ("tool", ("count_equipment", {"group_by": "status", "search": "oscilloscope"})),
+        ("text", "14 oscilloscopes."),
+    )
+    await make_conversation(script).handle("oscilloscopes by status?", no_status)
+    result = script.tool_returns()[0]
+    assert result["total"] == 14
+    assert result["breakdown"] == [
+        {"status": "available", "count": 10},
+        {"status": "in use", "count": 3},
+        {"status": "broken", "count": 1},
+    ]
+
+
+async def test_not_an_operator(make_conversation, api):
+    api.get("/labs/equipment").respond(
+        403,
+        json={
+            "error": {
+                "code": "permission_denied",
+                "message": "You do not have permission to perform this action.",
+                "details": [],
+                "request_id": "r1",
+            }
+        },
+    )
+    script = Script(
+        ("tool", ("count_equipment", {})),
+        ("text", "Your role cannot read the inventory."),
+    )
+    [reply] = await make_conversation(script).handle("how many units?", no_status)
+    assert reply["text"] == "Your role cannot read the inventory."
+    assert script.tool_returns()[0]["error_code"] == "permission_denied"

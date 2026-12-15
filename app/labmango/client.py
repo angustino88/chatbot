@@ -25,6 +25,10 @@ from .models import (
     DashboardBenchDetail,
     DashboardBenchPage,
     DashboardSummary,
+    Equipment,
+    EquipmentPage,
+    EquipmentStatusSummary,
+    FacetCount,
     LabProject,
     NamedRef,
     ProjectOption,
@@ -416,3 +420,72 @@ class LabMangoClient:
             "GET", "/labs/dashboard/rooms", params={"page_size": 100}
         )
         return [NamedRef.model_validate(item) for item in data or []]
+
+    # Equipment (lab operators) ----------------------------------------------------------
+
+    @staticmethod
+    def _equipment_filters(filters: dict[str, Any]) -> dict[str, Any]:
+        """Query parameters for the equipment filters: lists become comma-separated, booleans text."""
+        params: dict[str, Any] = {}
+        for key, value in filters.items():
+            if value is None or value == [] or value == "":
+                continue
+            if isinstance(value, bool):
+                params[key] = _bool(value)
+            elif isinstance(value, (list, tuple, set)):
+                params[key] = ",".join(map(str, value))
+            else:
+                params[key] = value
+        return params
+
+    async def list_equipment(
+        self,
+        *,
+        page: int = 1,
+        page_size: int = 20,
+        ordering: str = "name",
+        **filters: Any,
+    ) -> EquipmentPage:
+        """Equipment units. Filters: q, category, kind, type, manufacturer, product_model_id, status,
+        lifecycle_state, condition, assigned, on_loan, loan_overdue (see ``openapi/labs-equipment.yml``)."""
+        body = await self._request(
+            "GET",
+            "/labs/equipment",
+            params={
+                **self._equipment_filters(filters),
+                "ordering": ordering,
+                "page": page,
+                "page_size": page_size,
+            },
+        )
+        items = [Equipment.model_validate(item) for item in body.get("data") or []]
+        count = (body.get("meta") or {}).get("pagination", {}).get("count", len(items))
+        return EquipmentPage(items=items, count=count)
+
+    async def equipment_facets(
+        self, dimension: str, *, page_size: int = 100, **filters: Any
+    ) -> tuple[list[FacetCount], int]:
+        """Counts of units per value of ``dimension`` among the units matching ``filters``.
+
+        Returns the counts on the first page and the number of distinct values."""
+        body = await self._request(
+            "GET",
+            "/labs/equipment/facets",
+            params={
+                **self._equipment_filters(filters),
+                "dimension": dimension,
+                "page_size": page_size,
+            },
+        )
+        rows = [FacetCount.model_validate(item) for item in body.get("data") or []]
+        count = (body.get("meta") or {}).get("pagination", {}).get("count", len(rows))
+        return rows, count
+
+    async def equipment_status_summary(
+        self, *, category: int | None = None
+    ) -> EquipmentStatusSummary:
+        return EquipmentStatusSummary.model_validate(
+            await self._data(
+                "GET", "/labs/equipment/status-summary", params={"category": category}
+            )
+        )

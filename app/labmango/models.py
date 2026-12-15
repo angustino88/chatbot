@@ -269,3 +269,86 @@ class DashboardBenchDetail(DashboardBench):
 class DashboardBenchPage(_Model):
     items: list[DashboardBench]
     count: int
+
+
+# Equipment inventory (lab operators: coordinators and administrators) -------------
+
+
+class EquipmentPlacement(_Model):
+    target_type: Choice | None = None
+    bench: NamedRef | None = None
+    station: NamedRef | None = None
+    room: NamedRef | None = None
+    location_note: str = ""
+    storage_compartment: str = ""
+    rack_unit: int | None = None
+    rack_face: str = ""
+    placed_at: datetime | None = None
+
+
+class EquipmentLoan(_Model):
+    borrower: UserRef | None = None
+    borrower_name: str = ""
+    purpose: str = ""
+    handed_over_at: datetime | None = None
+    due_at: datetime | None = None
+    is_overdue: bool = False
+    returned_at: datetime | None = None
+
+
+class EquipmentComputingProfile(_Model):
+    hostname: str = ""
+    ip_address: str | None = None
+    os_name: str = ""
+
+
+class Equipment(_Model):
+    id: int
+    sku: str = ""
+    name: str = ""
+    category: NamedRef | None = None
+    kind: NamedRef | None = None
+    type: NamedRef | None = None
+    manufacturer: NamedRef | None = None
+    product_model: NamedRef | None = None
+    serial_number: str = ""
+    log_label: str = ""
+    owner: UserRef | None = None
+    department: NamedRef | None = None
+    group: NamedRef | None = None
+    placement: EquipmentPlacement | None = None
+    loan: EquipmentLoan | None = None
+    firmware_version: str = ""
+    warranty_end_date: date | None = None
+    is_calibration_required: bool = False
+    last_calibrated_at: datetime | None = None
+    next_calibration_due_at: datetime | None = None
+    is_calibration_overdue: bool = False
+    replacement_date: date | None = None
+    display_status: Choice | None = None
+    lifecycle_state: Choice
+    condition: Choice
+    computing: EquipmentComputingProfile | None = None
+
+
+class EquipmentPage(_Model):
+    items: list[Equipment]
+    count: int
+
+
+class FacetCount(_Model):
+    """One value of a dimension and how many units have it; ``value`` is None for "not set"."""
+
+    value: NamedRef | None = None
+    equipment_count: int
+
+
+class StatusCount(_Model):
+    status: Choice
+    resource_count: int
+
+
+class EquipmentStatusSummary(_Model):
+    total_count: int
+    unknown_status_count: int = 0
+    statuses: list[StatusCount] = Field(default_factory=list)

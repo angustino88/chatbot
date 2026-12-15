@@ -6,6 +6,7 @@ and leave a :class:`~app.assistant.actions.PendingAction` for the user to confir
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import logging
 from datetime import datetime, timedelta
@@ -17,6 +18,7 @@ from pydantic_ai import Agent, ModelRetry, RunContext
 from app.labmango.client import ApiError
 from app.labmango.models import Booking, BookingCheckResult
 
+from . import equipment as eq
 from . import resources
 from .actions import PendingAction
 from .clock import describe_time_zone, humanize_minutes
@@ -32,6 +34,8 @@ MAX_STATUS_LIST = 20
 # Benches with a computer scanned when looking a computer, sample or license up by name.
 EQUIPMENT_SCAN_PAGES = 3
 EQUIPMENT_SCAN_PAGE_SIZE = 100
+MAX_EQUIPMENT_LIST = 15
+MAX_BREAKDOWN_ROWS = 30
 
 agent: Agent[AssistantDeps, str] = Agent(
     deps_type=AssistantDeps, output_type=str, retries=2
@@ -82,7 +86,14 @@ documentation and upcoming bookings, find_resources_by_status for lists ("which 
 "free benches in Room 101"), and lab_overview for overall numbers. Status describes right now only; to \
 know whether a bench can be booked for a period, use find_available_benches. Relay each result's summary; \
 never name who else is using or has booked a bench.
-9. For requests outside lab benches, their status, bookings and lab rules, say briefly what you can help with.
+9. Equipment inventory questions from lab coordinators ("how many oscilloscopes are there?", "where is \
+SN 12345?", "which units are overdue for calibration?", "count spectrum analyzers by product model"): use \
+find_equipment to find units with their properties and location, and count_equipment for totals and \
+breakdowns. Put model numbers, manufacturer, kind, serial numbers and names in search. These tools are for \
+lab coordinators and administrators; if the backend refuses, say the user's role cannot read the equipment \
+inventory. Always state the total, and say when only part of a list is shown.
+10. For requests outside lab benches, equipment, their status, bookings and lab rules, say briefly what you \
+can help with.
 
 Buttons: present_choices shows up to {MAX_CHOICES} buttons, and the user cannot type while they are \
 shown. Use it only for a short list of known options, and add an option such as "Something else" when the \
@@ -536,6 +547,199 @@ async def find_resources_by_status(
 async def list_rooms(ctx: RunContext[AssistantDeps]) -> dict[str, Any]:
     """The lab's rooms."""
     return {"rooms": [r.name for r in await ctx.deps.rooms()]}
+
+
+# Equipment inventory tools (lab coordinators and administrators) -------------------
+
+
+async def _category_id(
+    ctx: RunContext[AssistantDeps], category: str
+) -> int | dict[str, Any]:
+    """The id of the equipment category named ``category``, or an error result listing them."""
+    if "equipment_categories" not in ctx.deps.cache:
+        rows, _ = await ctx.deps.client.equipment_facets("category")
+        ctx.deps.cache["equipment_categories"] = [r.value for r in rows if r.value]
+    categories = ctx.deps.cache["equipment_categories"]
+    wanted = category.strip().casefold()
+    exact = [c for c in categories if c.name.casefold() == wanted]
+    found = exact or [c for c in categories if wanted in c.name.casefold()]
+    if len(found) == 1:
+        return found[0].id
+    return {
+        "error": f"No single equipment category matches {category!r}. Use one of these, or put the "
+        "word in search instead (it matches kind, manufacturer, product model, name, SKU and serial).",
+        "categories": [c.name for c in (found or categories)][:40],
+    }
+
+
+async def _equipment_filters(
+    ctx: RunContext[AssistantDeps],
+    *,
+    search: str | None,
+    category: str | None,
+    status: list[str] | None,
+    condition: str | None,
+    lifecycle: str | None,
+    on_loan: bool | None,
+    loan_overdue: bool | None,
+    assigned_to_bench: bool | None,
+) -> dict[str, Any]:
+    filters: dict[str, Any] = {
+        "q": search.strip() if search and search.strip() else None,
+        "status": list(status or []),
+        "condition": condition,
+        "lifecycle_state": lifecycle,
+        "on_loan": on_loan,
+        "loan_overdue": loan_overdue,
+        "assigned": assigned_to_bench,
+    }
+    if category and category.strip():
+        found = await _category_id(ctx, category)
+        if isinstance(found, dict):
+            return found
+        filters["category"] = found
+    return filters
+
+
+EquipmentCondition = Literal["operational", "in_maintenance", "out_of_service"]
+EquipmentLifecycle = Literal[
+    "planned", "in_service", "transferred_out", "retired", "lost"
+]
+
+
+@tool
+async def find_equipment(
+    ctx: RunContext[AssistantDeps],
+    search: str | None = None,
+    category: str | None = None,
+    status: list[eq.EquipmentStatus] | None = None,
+    condition: EquipmentCondition | None = None,
+    lifecycle: EquipmentLifecycle | None = None,
+    on_loan: bool | None = None,
+    loan_overdue: bool | None = None,
+    assigned_to_bench: bool | None = None,
+) -> dict[str, Any]:
+    """Find equipment units and show their properties: status, lifecycle, condition, category, kind, type, manufacturer, product model, serial number, where it is, loan, calibration, warranty, owner. Also answers "where is X".
+
+    Args:
+        search: Text in the name, SKU, serial number, old label, kind, manufacturer or product model.
+        category: Equipment category name, e.g. "Computing".
+        status: Computed status; several values mean any of them.
+        condition: Whether the unit works.
+        lifecycle: Whether the lab owns and runs the unit.
+        on_loan: True for units lent out now, False for units not lent out.
+        loan_overdue: True for units whose loan is past due.
+        assigned_to_bench: True for units assigned to a bench, False for unassigned units.
+    """
+    filters = await _equipment_filters(
+        ctx,
+        search=search,
+        category=category,
+        status=status,
+        condition=condition,
+        lifecycle=lifecycle,
+        on_loan=on_loan,
+        loan_overdue=loan_overdue,
+        assigned_to_bench=assigned_to_bench,
+    )
+    if "error" in filters:
+        return filters
+    await ctx.deps.status("Searching the equipment inventory…")
+    page = await ctx.deps.client.list_equipment(page_size=MAX_EQUIPMENT_LIST, **filters)
+    answer: dict[str, Any] = {
+        "total": page.count,
+        "equipment": [eq.equipment_view(item, ctx.deps.clock) for item in page.items],
+    }
+    if page.count > len(page.items):
+        answer["note"] = (
+            f"Only the first {len(page.items)} of {page.count} are listed. Use count_equipment for "
+            "a breakdown, or narrow the search."
+        )
+    if not page.items:
+        answer["note"] = (
+            "No equipment matches. Try fewer filters or a shorter search text."
+        )
+    return answer
+
+
+@tool
+async def count_equipment(
+    ctx: RunContext[AssistantDeps],
+    group_by: eq.GroupBy | None = None,
+    search: str | None = None,
+    category: str | None = None,
+    status: list[eq.EquipmentStatus] | None = None,
+    condition: EquipmentCondition | None = None,
+    lifecycle: EquipmentLifecycle | None = None,
+    on_loan: bool | None = None,
+    loan_overdue: bool | None = None,
+    assigned_to_bench: bool | None = None,
+) -> dict[str, Any]:
+    """Count equipment units matching the filters, optionally broken down by status, category, kind, type, manufacturer, product model, department or group.
+
+    Args:
+        group_by: Breakdown to return with the total; leave empty for the total only.
+        search: Text in the name, SKU, serial number, old label, kind, manufacturer or product model.
+        category: Equipment category name.
+        status: Computed status; several values mean any of them.
+        condition: Whether the unit works.
+        lifecycle: Whether the lab owns and runs the unit.
+        on_loan: True for units lent out now.
+        loan_overdue: True for units whose loan is past due.
+        assigned_to_bench: True for units assigned to a bench, False for unassigned units.
+    """
+    filters = await _equipment_filters(
+        ctx,
+        search=search,
+        category=category,
+        status=status,
+        condition=condition,
+        lifecycle=lifecycle,
+        on_loan=on_loan,
+        loan_overdue=loan_overdue,
+        assigned_to_bench=assigned_to_bench,
+    )
+    if "error" in filters:
+        return filters
+    await ctx.deps.status("Counting equipment…")
+    client = ctx.deps.client
+    total = (await client.list_equipment(page_size=1, **filters)).count
+    answer: dict[str, Any] = {"total": total}
+    if group_by is None or total == 0:
+        return answer
+
+    if group_by == "status":
+        wanted = filters.get("status") or list(eq.EQUIPMENT_STATUSES)
+        others = {k: v for k, v in filters.items() if k != "status"}
+        pages = await asyncio.gather(
+            *(client.list_equipment(page_size=1, **others, status=[s]) for s in wanted)
+        )
+        breakdown = [
+            {"status": s.replace("_", " "), "count": p.count}
+            for s, p in zip(wanted, pages)
+            if p.count
+        ]
+    else:
+        rows, distinct = await client.equipment_facets(
+            eq.FACET_DIMENSIONS[group_by], **filters
+        )
+        breakdown = [
+            {
+                group_by: row.value.name if row.value else "(not set)",
+                "count": row.equipment_count,
+            }
+            for row in rows
+            if row.equipment_count
+        ]
+        if distinct > len(rows):
+            answer["note"] = f"Only {len(rows)} of {distinct} values were counted."
+    breakdown.sort(key=lambda row: -row["count"])
+    answer["breakdown"] = breakdown[:MAX_BREAKDOWN_ROWS]
+    if len(breakdown) > MAX_BREAKDOWN_ROWS:
+        answer["note"] = (
+            f"The {MAX_BREAKDOWN_ROWS} largest of {len(breakdown)} groups are shown."
+        )
+    return answer
 
 
 @tool

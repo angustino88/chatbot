@@ -36,6 +36,8 @@ browser widget ──WebSocket──▶ transport/websocket.py   auth, heartbeat
 | Resource status: benches with lifecycle, condition, current booking and computer activity | `GET /labs/dashboard` (filters: `q`, `activity_status`, `condition`, `lifecycle_status`, `has_computing`, `is_booked`, `is_favorite`, `location`) |
 | One bench with its equipment, licenses, samples and upcoming bookings | `GET /labs/dashboard/benches/{id}` |
 | Rooms (cached per connection) | `GET /labs/dashboard/rooms` |
+| Equipment units with properties, location, loan and calibration (lab operators) | `GET /labs/equipment` (filters: `q`, `category`, `status`, `condition`, `lifecycle_state`, `on_loan`, `loan_overdue`, `assigned`) |
+| Equipment counts per category, kind, type, manufacturer, product model, department or group (lab operators) | `GET /labs/equipment/facets?dimension=` |
 
 The chatbot has no rules of its own about overlaps, durations, approval or downtime. It asks the backend
 (`actions/check`) and reports the backend's own problem messages and alternatives.
@@ -56,6 +58,19 @@ and `list_rooms`. `app/assistant/resources.py` turns dashboard data into plain v
   addresses are dropped before anything reaches the model.
 - The backend search does not cover equipment names, so when `q` finds nothing, `check_resource_status` looks
   through the benches with a computer (at most 3 pages of 100) for a matching computer, sample or license.
+
+Equipment inventory tools, for lab coordinators and administrators (the backend answers 403 to anyone
+else, and the model says the user's role cannot read the inventory):
+
+- `find_equipment` lists up to 15 units with the total. Each unit shows its status, lifecycle, condition,
+  category, kind, type, manufacturer, product model, serial number, location (bench, station, room,
+  compartment, rack unit or note), open loan, calibration, warranty, owner, department and group.
+  `app/assistant/equipment.py` builds these views.
+- `count_equipment` gives the total for the same filters, optionally broken down by status, category,
+  kind, type, manufacturer, product model, department or group. The facet endpoint gives the breakdowns. It
+  has no status dimension, so a status breakdown counts each status with a one-row list call, in parallel.
+- Category names are resolved to ids from the category facet, cached per connection. Kind, manufacturer,
+  product model, serial number and name go into the backend's text search.
 
 Proposal tools: `propose_new_booking`, `propose_booking_change`, `propose_cancellation`. Each one checks
 the request with the backend. If the request can go ahead, the tool stores a `PendingAction` with a summary

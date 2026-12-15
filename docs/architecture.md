@@ -17,8 +17,8 @@ browser widget ──WebSocket──▶ transport/websocket.py   auth, heartbeat
 | Package | Responsibility |
 | --- | --- |
 | `app/labmango` | Typed async client for the LabMango API. Unwraps the `{data, meta}` envelope and raises `ApiError(status, code, message, details, request_id)` for the `{error}` envelope. `BackendUnavailable` covers network failures and timeouts. |
-| `app/assistant` | The agent, its instructions and tools (`agent.py`), the per-turn dependencies (`deps.py`), pending write actions (`actions.py`) and the user's time zone (`clock.py`). |
-| `app/conversation` | The turn engine (`engine.py`) and session persistence (`store.py`, Redis or in-memory). |
+| `app/assistant` | The agent, its instructions and tools (`agent.py`), the chat model for the configured provider (`llm.py`), the per-turn dependencies (`deps.py`), pending write actions (`actions.py`) and the user's time zone (`clock.py`). |
+| `app/conversation` | The turn engine (`engine.py`), session persistence (`store.py`, Redis or in-memory), and token measurement and budget (`usage.py`). |
 | `app/transport` | WebSocket protocol models, the connection loop, and the `Services` container built at startup. |
 
 ## Backend endpoints used
@@ -131,3 +131,14 @@ by name and, when the user names one, a bench, then calls the backend check. The
 line: units already on the bench, ready units to take (closest first, each unit counted once), units with
 problems and how many are missing, plus whether the set-up can be done. The model only relays this. Coordinators
 create and edit templates in LabMango (`/labs/bench-setup-templates`); the bot does not write them.
+
+## Token usage and budget
+
+`engine.py` asks `usage.py` before each agent run whether the user's and the lab's daily limits allow a turn;
+if not, it answers without the model. The run gets `UsageLimits` (model calls, and tokens capped at what is
+left of the user's day) and a `RunUsage` that pydantic-ai fills in as it goes, so a turn that fails or hits a
+limit is still measured. After the run, a `TurnRecord` is added to Redis hashes per UTC day
+(`chatbot:usage:<date>` and `chatbot:usage:<date>:user:<id>`), a sorted set of tokens per user
+(`...:users`), and the newest 2000 latencies (`...:latency`). pydantic-ai counts cached input inside
+`input_tokens`; the record stores uncached input, cache reads and cache writes separately and prices each.
+`/usage/summary` and `python -m app.usage_report` read the same keys.

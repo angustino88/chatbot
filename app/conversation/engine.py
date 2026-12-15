@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
+from pydantic_ai.exceptions import UsageLimitExceeded
 from pydantic_ai.messages import (
     ModelMessage,
     ModelMessagesTypeAdapter,
@@ -20,6 +22,8 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models import Model
+from pydantic_ai.settings import ModelSettings
+from pydantic_ai.usage import RunUsage
 
 from app.assistant import actions
 from app.assistant.agent import agent
@@ -29,14 +33,33 @@ from app.labmango.client import ApiError, LabMangoClient
 from app.labmango.models import CurrentUser
 
 from .store import SessionState, SessionStore
+from .usage import (
+    Budget,
+    MemoryCounters,
+    Outcome,
+    Pricing,
+    TurnRecord,
+    UsageMeter,
+)
 
 logger = logging.getLogger(__name__)
 
 MENU = "/menu"
 EXIT = "/exit"
+USAGE = "/usage"
 MAX_MESSAGE_CHARS = 2000
 
 TROUBLE = "Sorry, I ran into a problem answering that. Please try again in a moment."
+TOO_MUCH_WORK = (
+    "That question needs more lookups than I can do for one message. "
+    "Could you ask about one bench, template or kind of equipment at a time?"
+)
+BUDGET_REACHED = {
+    "user": "You have reached today's limit for the assistant. It resets at 00:00 UTC; "
+    "LabMango itself still works as usual.",
+    "everyone": "The assistant has reached today's usage limit for the lab. It resets at 00:00 UTC; "
+    "LabMango itself still works as usual.",
+}
 
 
 def bot_message(
@@ -81,6 +104,10 @@ class Conversation:
     model: Model
     max_turns: int = 12
     turn_timeout: float = 90.0
+    model_settings: ModelSettings | None = None
+    meter: UsageMeter = field(default_factory=lambda: UsageMeter(MemoryCounters()))
+    budget: Budget = field(default_factory=lambda: Budget(6, 100_000, 0, 0))
+    pricing: Pricing = field(default_factory=lambda: Pricing(0.10, 0.50, 0.01, 0.125))
     cache: dict[str, Any] = field(default_factory=dict)
 
     async def _state(self) -> SessionState:
@@ -124,6 +151,8 @@ class Conversation:
             return []
         if text == MENU:
             return await self.reset()
+        if text == USAGE:
+            return [bot_message(await self.usage_text())]
 
         state = await self._state()
         pending, state.pending = state.pending, None
@@ -140,7 +169,29 @@ class Conversation:
             return await self._finish(state, bot_message(reply))
         return await self._run_agent(state, text, status)
 
+    async def usage_text(self) -> str:
+        today = await self.meter.user_today(self.user.id)
+        line = f"Today (UTC) you have used {today.tokens:,} tokens in {today['turns']} messages"
+        limit = self.budget.user_daily_tokens
+        if limit:
+            left = max(limit - today.tokens, 0)
+            line += f", {left:,} of your daily {limit:,} are left"
+        return line + "."
+
     # Internals ---------------------------------------------------------------
+
+    async def _measure(self, usage: RunUsage, started: float, outcome: Outcome) -> None:
+        record = TurnRecord.from_run(
+            self.user.id,
+            usage,
+            latency_ms=round((time.perf_counter() - started) * 1000),
+            outcome=outcome,
+            pricing=self.pricing,
+        )
+        try:
+            await self.meter.record(record)
+        except Exception:  # measuring must never break the chat
+            logger.exception("Could not record token usage for %s", self.key)
 
     def _history(self, state: SessionState) -> list[ModelMessage]:
         try:
@@ -183,6 +234,15 @@ class Conversation:
         return await self._finish(state, bot_message(reply, is_complete=True))
 
     async def _run_agent(self, state: SessionState, text: str, status: StatusCallback):
+        user_today = await self.meter.user_today(self.user.id)
+        refusal = self.budget.refusal(user_today, await self.meter.everyone_today())
+        if refusal is not None:
+            await self.meter.record_blocked(self.user.id)
+            logger.warning(
+                "Token budget reached (%s) for user %s", refusal, self.user.id
+            )
+            return await self._finish(state, bot_message(BUDGET_REACHED[refusal]))
+
         deps = AssistantDeps(
             client=self.client,
             user=self.user,
@@ -190,6 +250,9 @@ class Conversation:
             status=status,
             cache=self.cache,
         )
+        usage = RunUsage()
+        outcome: Outcome = "error"
+        started = time.perf_counter()
         await status("Thinking…")
         try:
             result = await asyncio.wait_for(
@@ -197,18 +260,29 @@ class Conversation:
                     text,
                     deps=deps,
                     model=self.model,
+                    model_settings=self.model_settings,
                     message_history=self._history(state),
+                    usage_limits=self.budget.usage_limits(user_today),
+                    usage=usage,
                 ),
                 timeout=self.turn_timeout,
             )
+            outcome = "ok"
         except SessionExpired:
             raise
+        except UsageLimitExceeded as exc:
+            outcome = "turn_limit"
+            logger.warning("Turn limit for %s: %s", self.key, exc)
+            return await self._finish(state, bot_message(TOO_MUCH_WORK))
         except asyncio.TimeoutError:
+            outcome = "timeout"
             logger.warning("Agent run timed out for %s", self.key)
             return await self._finish(state, bot_message(TROUBLE))
         except Exception:
             logger.exception("Agent run failed for %s", self.key)
             return await self._finish(state, bot_message(TROUBLE))
+        finally:
+            await self._measure(usage, started, outcome)
 
         self._set_history(state, result.all_messages())
         reply = result.output.strip()

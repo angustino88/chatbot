@@ -99,10 +99,11 @@ async def test_list_my_bookings_params(api, client):
             },
         }
     )
-    page = await client.list_my_bookings(starts_at_after=at("2030-01-01T08:00"), q="RF")
+    page = await client.list_my_bookings(ends_at_gte=at("2030-01-01T08:00"), q="RF")
     params = route.calls.last.request.url.params
     assert params["view_side"] == "my_booking"
-    assert params["starts_at_after"] == "2030-01-01T08:00:00+07:00"
+    assert params["ends_at_gte"] == "2030-01-01T08:00:00+07:00"
+    assert "starts_at_lt" not in params
     assert params["q"] == "RF" and params["ordering"] == "starts_at"
     assert page.count == 1 and page.items[0].bench.name == "RF Bench 7"
 
@@ -131,6 +132,29 @@ async def test_availability_omits_unused_params(api, client):
         "mode": "fully_free",
         "limit": "10",
     }
+
+
+async def test_availability_sends_free_minutes_min_with_any_free(api, client):
+    route = api.get("/labs/benches/availability").respond(
+        json={
+            "data": {
+                "window_starts_at": "2030-01-02T07:00:00Z",
+                "window_ends_at": "2030-01-02T09:00:00Z",
+                "is_truncated": False,
+                "benches": [],
+            }
+        }
+    )
+    await client.bench_availability(
+        starts_at=at("2030-01-02T14:00"),
+        ends_at=at("2030-01-02T16:00"),
+        mode="any_free",
+        free_minutes_min=15,
+    )
+    params = dict(route.calls.last.request.url.params)
+    assert params["mode"] == "any_free"
+    assert params["free_minutes_min"] == "15"
+    assert "min_free_minutes" not in params
 
 
 async def test_booking_code_is_path_escaped(api, client):

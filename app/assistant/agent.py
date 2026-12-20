@@ -199,7 +199,7 @@ async def _bench_label(
             ends_at=end,
             bench_ids=[bench_id],
             mode="any_free",
-            min_free_minutes=10,
+            free_minutes_min=10,
             limit=1,
         )
     except ApiError as exc:
@@ -321,7 +321,7 @@ async def find_available_benches(
         q=bench_name,
         has_computing=needs_computer,
         mode="any_free" if partly_free_ok else "fully_free",
-        min_free_minutes=min_free,
+        free_minutes_min=min_free,
     )
     clock = ctx.deps.clock
     benches = [
@@ -374,12 +374,12 @@ async def list_my_bookings(
     client = ctx.deps.client
     if period == "upcoming":
         page = await client.list_my_bookings(
-            starts_at_after=now, q=search, ordering="starts_at", page_size=50
+            ends_at_gte=now, q=search, ordering="starts_at", page_size=50
         )
         items = [b for b in page.items if b.is_active and b.ends_at > now]
     else:
         page = await client.list_my_bookings(
-            starts_at_before=now, q=search, ordering="-starts_at", page_size=10
+            starts_at_lt=now, q=search, ordering="-starts_at", page_size=10
         )
         items = page.items
     return {

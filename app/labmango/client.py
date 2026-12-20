@@ -206,22 +206,23 @@ class LabMangoClient:
     async def list_my_bookings(
         self,
         *,
-        starts_at_after: datetime | None = None,
-        starts_at_before: datetime | None = None,
+        ends_at_gte: datetime | None = None,
+        starts_at_lt: datetime | None = None,
         q: str | None = None,
         ordering: str = "starts_at",
         page_size: int = 20,
     ) -> BookingPage:
-        """The caller's own bookings that overlap the optional window."""
+        """The caller's own bookings that overlap the optional window ``[ends_at_gte, starts_at_lt)``.
+
+        ``ends_at_gte`` keeps bookings that end at or after it; ``starts_at_lt`` keeps those that start before it.
+        """
         body = await self._request(
             "GET",
             "/labs/bench-bookings",
             params={
                 "view_side": "my_booking",
-                "starts_at_after": _iso(starts_at_after) if starts_at_after else None,
-                "starts_at_before": _iso(starts_at_before)
-                if starts_at_before
-                else None,
+                "ends_at_gte": _iso(ends_at_gte) if ends_at_gte else None,
+                "starts_at_lt": _iso(starts_at_lt) if starts_at_lt else None,
                 "q": q or None,
                 "ordering": ordering,
                 "page_size": page_size,
@@ -328,7 +329,7 @@ class LabMangoClient:
         bench_ids: list[int] | None = None,
         has_computing: bool | None = None,
         mode: Literal["fully_free", "any_free"] = "fully_free",
-        min_free_minutes: int | None = None,
+        free_minutes_min: int | None = None,
         limit: int = 10,
     ) -> AvailabilityResult:
         data = await self._data(
@@ -343,7 +344,7 @@ class LabMangoClient:
                 if has_computing is not None
                 else None,
                 "mode": mode,
-                "min_free_minutes": min_free_minutes if mode == "any_free" else None,
+                "free_minutes_min": free_minutes_min if mode == "any_free" else None,
                 "limit": limit,
             },
         )

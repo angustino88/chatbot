@@ -1,7 +1,8 @@
 """The chat model: Claude through the Anthropic API, or any OpenAI-compatible endpoint.
 
 Either can sit behind a company gateway: the key in a header of the gateway's choice, extra headers and query
-parameters, a company CA, a client certificate (mutual TLS), and OAuth 2.0 client-credentials tokens.
+parameters, a company CA, a client certificate (mutual TLS), and OAuth 2.0 client-credentials tokens. A second
+endpoint can stand in while the first one is down.
 """
 
 from __future__ import annotations
@@ -11,12 +12,19 @@ import logging
 import ssl
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import certifi
 import httpx
-from pydantic_ai.models import Model
+from pydantic_ai.exceptions import (
+    FallbackExceptionGroup,
+    ModelAPIError,
+    ModelHTTPError,
+)
+from pydantic_ai.messages import ModelMessage, ModelResponse
+from pydantic_ai.models import Model, ModelRequestParameters
+from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.settings import ModelSettings
 
 from app.settings import Settings
@@ -206,13 +214,87 @@ def _sdk_key(settings: Settings) -> str:
     return settings.LLM_API_KEY.get_secret_value()
 
 
+# How long a failed endpoint is left alone before it is tried again.
+COOL_DOWN_SECONDS = 60
+# The request itself is wrong, or too large: another endpoint would be sent the same mistake.
+NOT_AN_OUTAGE = frozenset({400, 413, 422})
+
+
+def _is_outage(exc: Exception) -> bool:
+    if isinstance(exc, ModelHTTPError):
+        return exc.status_code not in NOT_AN_OUTAGE
+    return isinstance(exc, ModelAPIError)
+
+
+class FailoverModel(FallbackModel):
+    """Tries the endpoints in order, and leaves one that just failed for last.
+
+    Without the pause, every model call of a turn would wait for the dead endpoint's timeout again. Each
+    endpoint keeps its own settings (effort, extra body fields) on its model.
+    """
+
+    def __init__(
+        self, *models: Model, clock: Callable[[], float] = time.monotonic
+    ) -> None:
+        super().__init__(models[0], *models[1:], fallback_on=_is_outage)
+        self._clock = clock
+        self._retry_at = [0.0] * len(models)
+
+    async def request(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+    ) -> ModelResponse:
+        now = self._clock()
+        # Rested endpoints first, in order; one that just failed only when nothing else is left.
+        order = sorted(range(len(self.models)), key=lambda i: self._retry_at[i] > now)
+        failures: list[Exception] = []
+        for i in order:
+            model = self.models[i]
+            try:
+                response = await model.request(
+                    messages, model_settings, model_request_parameters
+                )
+            except Exception as exc:
+                if not _is_outage(exc):
+                    raise
+                status = getattr(exc, "status_code", None)
+                logger.warning(
+                    "LLM endpoint %d (%s) failed: %s",
+                    i + 1,
+                    model.model_name,
+                    status or type(exc).__name__,
+                )
+                self._retry_at[i] = self._clock() + COOL_DOWN_SECONDS
+                failures.append(exc)
+                continue
+            self._retry_at[i] = 0.0
+            return response
+        raise FallbackExceptionGroup("Every LLM endpoint failed", failures)
+
+
 def build_chat_model(settings: Settings) -> ChatModel:
+    second = settings.fallback_endpoint()
+    if second is None:
+        return build_endpoint(settings)
+    # No retry on the same endpoint: the other one is the retry, and the turn has a time limit.
+    chats = [build_endpoint(s, max_retries=0) for s in (settings, second)]
+    return ChatModel(
+        model=FailoverModel(*(chat.model for chat in chats)),
+        settings=ModelSettings(),
+        closers=[close for chat in chats for close in chat.closers],
+    )
+
+
+def build_endpoint(settings: Settings, max_retries: int = 1) -> ChatModel:
+    """The model of one endpoint, ignoring LLM_FALLBACK."""
     if settings.LLM_PROVIDER == "anthropic":
-        return _anthropic(settings)
-    return _openai(settings)
+        return _anthropic(settings, max_retries)
+    return _openai(settings, max_retries)
 
 
-def _anthropic(settings: Settings) -> ChatModel:
+def _anthropic(settings: Settings, max_retries: int) -> ChatModel:
     from anthropic import AsyncAnthropic, DefaultAsyncHttpxClient
     from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
     from pydantic_ai.providers.anthropic import AnthropicProvider
@@ -222,23 +304,27 @@ def _anthropic(settings: Settings) -> ChatModel:
         api_key=_sdk_key(settings),
         base_url=settings.LLM_BASE_URL or None,
         timeout=settings.LLM_TIMEOUT_SECONDS,
-        max_retries=1,
+        max_retries=max_retries,
         default_headers=settings.LLM_EXTRA_HEADERS or None,
         default_query=settings.LLM_EXTRA_QUERY or None,
         http_client=DefaultAsyncHttpxClient(**connection.options),
     )
-    model = AnthropicModel(
-        settings.MODEL_NAME, provider=AnthropicProvider(anthropic_client=client)
-    )
-    model_settings = AnthropicModelSettings(
-        max_tokens=settings.LLM_MAX_OUTPUT_TOKENS,
-        anthropic_effort=settings.LLM_EFFORT,
-    )
+    model_settings = AnthropicModelSettings(max_tokens=settings.LLM_MAX_OUTPUT_TOKENS)
+    if settings.LLM_EFFORT != "off":
+        model_settings["anthropic_effort"] = settings.LLM_EFFORT
+    if settings.LLM_EXTRA_BODY:
+        model_settings["extra_body"] = settings.LLM_EXTRA_BODY
     if settings.LLM_PROMPT_CACHE:
-        # Tools come first in the prompt and never change: one breakpoint there. The instructions hold the
-        # current minute, so the conversation breakpoint pays off between the model calls of one turn.
+        # The prompt is tools, instructions, conversation. The first two stay the same while a conversation
+        # keeps its skills, and history only grows until it is shortened, so all three are worth a breakpoint.
         model_settings["anthropic_cache_tool_definitions"] = True
+        model_settings["anthropic_cache_instructions"] = True
         model_settings["anthropic_cache_messages"] = True
+    model = AnthropicModel(
+        settings.MODEL_NAME,
+        provider=AnthropicProvider(anthropic_client=client),
+        settings=model_settings,
+    )
     return ChatModel(
         model=model,
         settings=model_settings,
@@ -246,9 +332,10 @@ def _anthropic(settings: Settings) -> ChatModel:
     )
 
 
-def _openai(settings: Settings) -> ChatModel:
+def _openai(settings: Settings, max_retries: int) -> ChatModel:
     from openai import AsyncOpenAI
     from pydantic_ai.models.openai import OpenAIChatModel
+    from pydantic_ai.profiles.openai import OpenAIModelProfile
     from pydantic_ai.providers.openai import OpenAIProvider
 
     connection = _connection(settings)
@@ -262,13 +349,28 @@ def _openai(settings: Settings) -> ChatModel:
         default_headers=settings.LLM_EXTRA_HEADERS or None,
         default_query=settings.LLM_EXTRA_QUERY or None,
         http_client=llm_http,
-        max_retries=1,
+        max_retries=max_retries,
     )
+    provider = OpenAIProvider(openai_client=client)
+    profile = OpenAIModelProfile.from_profile(
+        provider.model_profile(settings.MODEL_NAME)
+    )
+    if not settings.LLM_STRICT_TOOLS:
+        profile = replace(profile, openai_supports_strict_tool_definition=False)
+
+    model_settings = ModelSettings()
+    body = dict(settings.LLM_EXTRA_BODY)
+    if settings.LLM_MAX_TOKENS_FIELD == "max_tokens":
+        body["max_tokens"] = settings.LLM_MAX_OUTPUT_TOKENS
+    else:
+        model_settings["max_tokens"] = settings.LLM_MAX_OUTPUT_TOKENS
+    if body:
+        model_settings["extra_body"] = body
     model = OpenAIChatModel(
-        settings.MODEL_NAME, provider=OpenAIProvider(openai_client=client)
+        settings.MODEL_NAME, provider=provider, profile=profile, settings=model_settings
     )
     return ChatModel(
         model=model,
-        settings=ModelSettings(max_tokens=settings.LLM_MAX_OUTPUT_TOKENS),
+        settings=model_settings,
         closers=[llm_http.aclose, *connection.closers],
     )

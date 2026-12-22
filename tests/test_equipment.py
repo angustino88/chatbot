@@ -359,7 +359,7 @@ async def test_bench_setup_uses_backend_rules_and_relays_rows(make_conversation,
     assert first["now_at"] == "station Station A, room Room 101"
     assert first["product_model"] == "DSOX1204G"
     assert "warnings" not in first
-    assert second["nearness"] == "no recorded place" and second["now_at"] is None
+    assert second["nearness"] == "no recorded place" and "now_at" not in second
 
 
 async def test_bench_setup_with_problems_shows_warnings(make_conversation, api):

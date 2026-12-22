@@ -10,23 +10,23 @@ import asyncio
 import functools
 import logging
 from datetime import datetime, timedelta
-from pathlib import Path
 from typing import Any, Literal
 
 from pydantic_ai import Agent, ModelRetry, RunContext
+from pydantic_ai.tools import ToolDefinition
 
 from app.labmango.client import ApiError
 from app.labmango.models import Booking, BookingCheckResult
 
 from . import equipment as eq
-from . import resources
+from . import knowledge_base, resources, skills
 from .actions import PendingAction
 from .clock import describe_time_zone, humanize_minutes
-from .deps import AssistantDeps, SessionExpired
+from .deps import AssistantDeps, NeedMoreTools, SessionExpired
+from .text import closest, squash
 
 logger = logging.getLogger(__name__)
 
-KNOWLEDGE_DIR = Path(__file__).parent / "knowledge"
 MAX_AVAILABILITY_WINDOW = timedelta(days=14)
 MAX_CHOICES = 6
 MAX_STATUS_MATCHES = 5
@@ -37,22 +37,27 @@ EQUIPMENT_SCAN_PAGE_SIZE = 100
 MAX_EQUIPMENT_LIST = 15
 MAX_BREAKDOWN_ROWS = 30
 
+
+async def _offered_tools(
+    ctx: RunContext[AssistantDeps], tools: list[ToolDefinition]
+) -> list[ToolDefinition]:
+    active, allowed = ctx.deps.skills, ctx.deps.allowed_skills
+    return [t for t in tools if skills.is_offered(t.name, active, allowed)]
+
+
 agent: Agent[AssistantDeps, str] = Agent(
-    deps_type=AssistantDeps, output_type=str, retries=2
+    deps_type=AssistantDeps, output_type=str, retries=2, prepare_tools=_offered_tools
 )
 
 
-@agent.instructions
-def instructions(ctx: RunContext[AssistantDeps]) -> str:
-    clock = ctx.deps.clock
-    now = clock.now()
-    return f"""\
+INSTRUCTIONS = """\
 You are the LabMango booking assistant. LabMango manages the lab's rooms, stations and benches. You help \
-{ctx.deps.user.name} find free benches, book them, view, change or cancel their own bench bookings, and \
+{user} find free benches, book them, view, change or cancel their own bench bookings, and \
 check the live status of the lab's benches and their computers and equipment.
 
-Current time: {now:%A %Y-%m-%d %H:%M} in {describe_time_zone(clock.tz)}. Read every date and time the user \
-gives in this time zone. Tools take and return local times as YYYY-MM-DDTHH:MM.
+Each question starts with a line in square brackets, added by the app: the local time it was asked, in \
+{time_zone}. The newest one is the current time. Read every date and time the user gives in this time zone. \
+Tools take and return local times as YYYY-MM-DDTHH:MM.
 
 Domain
 - Rooms contain stations; stations contain benches. A booking reserves one bench for a period, is charged \
@@ -64,52 +69,98 @@ an approval status (pending, approved, rejected). Long bookings need a lab coord
 computer (free, active = a session is open, inactive, offline, maintaining).
 
 How to work
-1. Use tools for every fact about benches, availability, bookings, projects and rules. Never invent bench \
-names, booking codes, times, availability or rules.
-2. A new booking needs bench, start, end, project and reason. Ask only for what is missing, in one short \
+- Use tools for every fact about benches, availability, bookings, projects and rules. Never invent bench \
+names, booking codes, times, availability or rules. A field missing from a result is not recorded. Results of \
+earlier questions may be shortened or out of date: call the tool again when you need them.
+- When a name is not found and the result has did_you_mean, ask the user whether they meant one of those. \
+Never pick one for them.
+- A new booking needs bench, start, end, project and reason. Ask only for what is missing, in one short \
 question. A duration gives the end time. With no bench named, call find_available_benches and let the user \
 pick. With no project, call find_projects; if there is exactly one, use it and say so.
-3. Bookings, changes and cancellations happen only through propose_new_booking, propose_booking_change and \
+- Bookings, changes and cancellations happen only through propose_new_booking, propose_booking_change and \
 propose_cancellation. They check the request and show the user the details with a Confirm button. Nothing \
 is saved until the user presses Confirm, so never say a booking is made, changed or cancelled. After a \
 successful proposal, reply with one short sentence asking the user to check and confirm; the details are \
 shown automatically, so do not repeat them.
-4. A proposal is dropped as soon as the user answers anything other than Confirm. If they still want it, \
+- A proposal is dropped as soon as the user answers anything other than Confirm. If they still want it, \
 propose it again.
-5. When a check reports problems, explain them plainly and offer the alternatives it returned.
-6. To change or cancel, identify the booking first with list_my_bookings or get_booking_by_code. Ask which \
+- When a check reports problems, explain them plainly and offer the alternatives it returned.
+- To change or cancel, identify the booking first with list_my_bookings or get_booking_by_code. Ask which \
 one when several match.
-7. Answer questions about booking rules with get_booking_rules and read_lab_guidelines.
-8. Status questions ("is bench X working?", "is computer Y free?", "what is on bench Z?"): use \
-check_resource_status for a named bench, computer, sample or license, resource_details for its equipment, \
-documentation and upcoming bookings, find_resources_by_status for lists ("which computers are offline?", \
-"free benches in Room 101"), and lab_overview for overall numbers. Status describes right now only; to \
-know whether a bench can be booked for a period, use find_available_benches. Relay each result's summary; \
-never name who else is using or has booked a bench.
-9. Equipment inventory questions from lab coordinators ("how many oscilloscopes are there?", "where is \
-SN 12345?", "which units are overdue for calibration?", "count spectrum analyzers by product model"): use \
-find_equipment to find units with their properties and location, and count_equipment for totals and \
-breakdowns. Put model numbers, manufacturer, kind, serial numbers and names in search. These tools are for \
-lab coordinators and administrators; if the backend refuses, say the user's role cannot read the equipment \
-inventory. Always state the total, and say when only part of a list is shown.
-   To set up a bench ("what can I put on RF Bench 7?", "is there a free scope for bench 3?"), use \
-equipment_for_bench_setup. The backend already applies the assignment rules and sorts by nearness; relay \
-its result, mention warnings, and do not filter it yourself. You cannot assign equipment; the user does \
-that in LabMango.
-   Setup templates list the equipment a kind of set-up needs. For "can we set up X?", "check the RF \
-template for bench 7", "what is missing for template Y?", use check_setup_template (with the bench when \
-one is named); list_setup_templates shows which templates exist. Report each line's status, what is \
-missing, and where to take the ready units from; the backend has already matched and shared the units out.
-10. For requests outside lab benches, equipment, their status, bookings and lab rules, say briefly what you \
+- Answer questions about booking rules with get_booking_rules and read_lab_guidelines.
+- For the status of a named bench, computer, sample or license ("is bench X working?", "is computer Y \
+free?"), use check_resource_status. Status describes right now only; to know whether a bench can be booked \
+for a period, use find_available_benches. Relay each result's summary; never name who else is using or has \
+booked a bench.
+{skills}
+- For requests outside lab benches, equipment, their status, bookings and lab rules, say briefly what you \
 can help with.
 
-Buttons: present_choices shows up to {MAX_CHOICES} buttons, and the user cannot type while they are \
+Buttons: present_choices shows up to {max_choices} buttons, and the user cannot type while they are \
 shown. Use it only for a short list of known options, and add an option such as "Something else" when the \
 user might want an answer that is not listed.
 
 Style: plain text only, no Markdown (no asterisks, headings or tables). Be brief. Use "• " for list items. \
 Write times like "Tue 16 Dec 14:00–16:00". Show booking codes, never internal ids. Answer in the user's \
 language."""
+
+SKILL_INSTRUCTIONS = {
+    skills.STATUS: """\
+- More on status: resource_details for a bench's equipment, documentation and upcoming bookings, \
+find_resources_by_status for lists ("which computers are offline?", "free benches in Room 101"), and \
+lab_overview for overall numbers.""",
+    skills.EQUIPMENT: """\
+- Equipment inventory questions from lab coordinators ("how many oscilloscopes are there?", "where is \
+SN 12345?", "which units are overdue for calibration?", "count spectrum analyzers by product model"): use \
+find_equipment to find units with their properties and location, and count_equipment for totals and \
+breakdowns. Put model numbers, manufacturer, kind, serial numbers and names in search. These tools are for \
+lab coordinators and administrators; if the backend refuses, say the user's role cannot read the equipment \
+inventory. Always state the total, and say when only part of a list is shown.
+- To set up a bench ("what can I put on RF Bench 7?", "is there a free scope for bench 3?"), use \
+equipment_for_bench_setup. The backend already applies the assignment rules and sorts by nearness; relay \
+its result, mention warnings, and do not filter it yourself. You cannot assign equipment; the user does \
+that in LabMango.
+- Setup templates list the equipment a kind of set-up needs. For "can we set up X?", "check the RF \
+template for bench 7", "what is missing for template Y?", use check_setup_template (with the bench when \
+one is named); list_setup_templates shows which templates exist. Report each line's status, what is \
+missing, and where to take the ready units from; the backend has already matched and shared the units out.""",
+}
+NOT_PERMITTED = """\
+- The equipment inventory and bench setup templates are only for lab coordinators and administrators, which \
+this user is not. If they ask for those, say so."""
+MORE_TOOLS = """\
+- You see only the tools this conversation seems to need. If none of them can answer the question, call \
+load_more_tools before you say you cannot help."""
+
+
+@agent.instructions
+def instructions(ctx: RunContext[AssistantDeps]) -> str:
+    """The same text for every model call and turn while the skills stay the same.
+
+    Nothing here may change by itself, such as the time: that would restart the provider's prompt cache,
+    and Claude can reject a request whose instructions changed under its earlier reasoning.
+    """
+    deps = ctx.deps
+    parts = [text for skill, text in SKILL_INSTRUCTIONS.items() if skill in deps.skills]
+    if skills.EQUIPMENT not in deps.allowed_skills:
+        parts.append(NOT_PERMITTED)
+    if deps.allowed_skills - deps.skills:
+        parts.append(MORE_TOOLS)
+    return INSTRUCTIONS.format(
+        user=deps.user.name,
+        time_zone=describe_time_zone(deps.clock.tz),
+        skills="\n".join(parts),
+        max_choices=MAX_CHOICES,
+    )
+
+
+def _without_nulls(value: Any) -> Any:
+    """Fields the backend left empty say nothing and cost tokens in every row."""
+    if isinstance(value, dict):
+        return {k: _without_nulls(v) for k, v in value.items() if v is not None}
+    if isinstance(value, list):
+        return [_without_nulls(v) for v in value]
+    return value
 
 
 def tool(func):
@@ -121,7 +172,7 @@ def tool(func):
     @functools.wraps(func)
     async def wrapper(ctx: RunContext[AssistantDeps], *args: Any, **kwargs: Any) -> Any:
         try:
-            return await func(ctx, *args, **kwargs)
+            return _without_nulls(await func(ctx, *args, **kwargs))
         except ApiError as exc:
             if exc.is_unauthorized:
                 raise SessionExpired() from exc
@@ -256,12 +307,19 @@ async def get_booking_rules(ctx: RunContext[AssistantDeps]) -> dict[str, Any]:
 
 
 @tool
-async def read_lab_guidelines(ctx: RunContext[AssistantDeps]) -> str:
-    """The lab's written guidelines (booking etiquette, shared folders). Use for policy questions the booking rules do not answer."""
-    parts = [
-        path.read_text(encoding="utf-8") for path in sorted(KNOWLEDGE_DIR.glob("*.md"))
-    ]
-    return "\n\n".join(parts) or "No guidelines are published."
+async def read_lab_guidelines(ctx: RunContext[AssistantDeps], question: str) -> str:
+    """The lab's written guidelines (booking etiquette, shared folders): the sections that match the question. Use for policy questions the booking rules do not answer.
+
+    Args:
+        question: What to look up, as a few key words in English, e.g. "weekend booking approval".
+    """
+    return knowledge_base.search(question, knowledge_base.load_sections())
+
+
+@agent.tool_plain
+def load_more_tools() -> str:
+    """Get the tools you are missing: lists of benches by status, bench details, rooms, the lab overview, and for lab coordinators the equipment inventory and bench setup. Call it alone, when no other tool fits the question."""
+    raise NeedMoreTools()
 
 
 @tool
@@ -348,7 +406,10 @@ async def find_available_benches(
         "benches": benches,
         "more_benches_match": result.is_truncated,
     }
-    if not benches:
+    if not benches and bench_name and (names := await _did_you_mean(ctx, bench_name)):
+        answer["did_you_mean"] = names
+        answer["note"] = f"No bench is named {bench_name!r}."
+    elif not benches:
         answer["note"] = (
             "No bench matched. Try partly_free_ok=true, another time, or a different bench name."
             if not partly_free_ok
@@ -420,6 +481,15 @@ async def lab_overview(ctx: RunContext[AssistantDeps]) -> dict[str, Any]:
 # Resource status tools ----------------------------------------------------------
 
 
+async def _did_you_mean(ctx: RunContext[AssistantDeps], bench: str) -> list[str]:
+    """Bench names close to ``bench``; empty when a bench has this very name (it is only not free)."""
+    names = await ctx.deps.bench_names()
+    wanted = squash(bench)
+    if any(squash(n) == wanted for n in names):
+        return []
+    return closest(bench, names)
+
+
 async def _room_id(ctx: RunContext[AssistantDeps], room: str) -> int | dict[str, Any]:
     """The id of the room named ``room``, or an error result listing the rooms."""
     rooms = await ctx.deps.rooms()
@@ -465,11 +535,13 @@ async def check_resource_status(
                 break
         total = len(matches)
     if not matches:
-        return {
+        missing: dict[str, Any] = {
             "matches": [],
-            "note": f"Nothing named {text!r} was found. Ask for the exact bench or computer name, "
-            "or use find_resources_by_status to list benches.",
+            "note": f"Nothing named {text!r} was found. Ask for the exact bench or computer name.",
         }
+        if names := closest(text, await ctx.deps.bench_names()):
+            missing["did_you_mean"] = names
+        return missing
     return {
         "matches": [
             resources.status_view(b, clock, user_id)
@@ -813,7 +885,12 @@ async def _bench_by_name(ctx: RunContext[AssistantDeps], bench: str) -> Any:
     exact = [b for b in page.items if wanted in {b.name.casefold(), b.sku.casefold()}]
     benches = exact or page.items
     if not benches:
-        return {"error": f"No bench matches {bench!r}. Ask for the bench name."}
+        error: dict[str, Any] = {
+            "error": f"No bench matches {bench!r}. Ask for the bench name."
+        }
+        if names := closest(bench, await ctx.deps.bench_names()):
+            error["did_you_mean"] = names
+        return error
     if len(benches) > 1:
         return {
             "error": "Several benches match. Ask the user which one.",

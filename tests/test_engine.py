@@ -1,13 +1,14 @@
 """Turn engine and tools, with a scripted model instead of an LLM."""
 
 import json
+import re
 
 import pytest
 from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
 
 from app.assistant.actions import CONFIRM, CONFIRMATION_CHOICES, DISCARD, EDIT
 from app.assistant.deps import SessionExpired
-from app.conversation.engine import trim_history
+from app.conversation.history import fit
 from tests.conftest import (
     Script,
     availability_json,
@@ -405,16 +406,19 @@ async def test_history_persists_between_turns(make_conversation):
         for p in getattr(m, "parts", [])
         if p.part_kind == "user-prompt"
     ]
-    assert prompts == ["one", "two"]
+    # Each question carries the local time it was asked.
+    assert [p.split("\n", 1)[1] for p in prompts] == ["one", "two"]
+    assert all(re.match(r"\[\w+ \d{4}-\d\d-\d\d \d\d:\d\d\]\n", p) for p in prompts)
 
 
-def test_trim_history_cuts_only_at_user_turns():
+def test_history_is_cut_only_at_user_turns():
     msgs = []
     for i in range(5):
         msgs += [
             ModelRequest(parts=[UserPromptPart(content=f"u{i}")]),
             ModelResponse(parts=[TextPart(content=f"a{i}")]),
         ]
-    kept = trim_history(msgs, 2)
+    # Cut below the limit, so the next turns leave the history (and the prompt cache) alone.
+    kept = fit(msgs, max_turns=3, max_tokens=0)
     assert [m.parts[0].content for m in kept] == ["u3", "a3", "u4", "a4"]
-    assert trim_history(msgs, 10) == msgs
+    assert fit(msgs, max_turns=5, max_tokens=0) == msgs

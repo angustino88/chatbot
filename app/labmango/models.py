@@ -38,10 +38,18 @@ class CurrentUser(_Model):
     username: str
     display_name: str = ""
     effective_roles: dict[str, list[str]] = Field(default_factory=dict)
+    effective_permissions: dict[str, list[Choice]] | None = None
 
     @property
     def name(self) -> str:
         return self.display_name or self.username
+
+    @property
+    def lab_permissions(self) -> frozenset[str] | None:
+        """Codes such as ``lab_operations.manage``; None when the backend did not report them."""
+        if self.effective_permissions is None:
+            return None
+        return frozenset(p.value for p in self.effective_permissions.get("labs", []))
 
 
 # Bookings ---------------------------------------------------------------------

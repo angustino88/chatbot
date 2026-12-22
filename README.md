@@ -39,6 +39,46 @@ uv sync
 uv run uvicorn app.main:app --reload --port 1305
 ```
 
+## Which LLM endpoints work
+
+Any endpoint that speaks the Anthropic Messages API or OpenAI-style chat completions **and supports tool calling**:
+
+| Endpoint | `LLM_PROVIDER` | `LLM_BASE_URL` |
+| --- | --- | --- |
+| Claude (Anthropic API) | `anthropic` | leave out |
+| OpenAI | `openai` | `https://api.openai.com/v1` |
+| Azure OpenAI | `openai` | see the example under "Company LLM gateway" |
+| Google Gemini | `openai` | `https://generativelanguage.googleapis.com/v1beta/openai` |
+| vLLM, Ollama, LiteLLM, OpenRouter, your own server | `openai` | the server's `/v1` URL |
+| Your own server in front of Claude | `anthropic` | the URL before `/v1/messages` |
+
+After changing the endpoint, check it. This asks the model two tiny questions (a few hundred tokens), without
+Redis or LabMango, and reports whether it answers, calls tools, uses their results and counts tokens:
+
+```bash
+uv run python -m app.llm_check
+```
+
+Compatible servers differ in small ways. When one refuses a request:
+
+| Setting | Use |
+| --- | --- |
+| `LLM_MAX_TOKENS_FIELD=max_tokens` | The server does not know `max_completion_tokens` (many self-hosted ones). Without it such a server may also ignore the output cap |
+| `LLM_STRICT_TOOLS=false` | The server refuses `strict` in tool definitions |
+| `LLM_EXTRA_BODY` | JSON object of extra request fields, for example to turn a model's thinking off |
+| `LLM_EFFORT=off` | Claude models that do not know effort, such as Claude Haiku 4.5 |
+
+### A second endpoint
+
+`LLM_FALLBACK` names an endpoint that takes over while the first one is down (unreachable, timed out, refusing the
+key, rate limited or answering 5xx). It is a JSON object of the same `LLM_*`, `MODEL_NAME` and `PROXY_URL`
+settings. Only the timeout and the output cap carry over from the first endpoint; keys, headers and certificates
+never do. A failed endpoint is left alone for 60 seconds. A request the first endpoint refuses as wrong (400, 413,
+422) is not repeated on the second.
+
+Conversations, including LabMango data, then go to both providers, so choose one your data policy allows. The
+cost estimate uses the one set of `PRICE_*` settings for both.
+
 ## Company LLM gateway
 
 Both providers can go through a company gateway or proxy instead of the provider's own API. Point
@@ -72,6 +112,20 @@ logged with its status and OAuth error code, never the secret.
 The gateway must pass tool calls through and return token usage in its responses, or the usage report and
 the token limits see zero.
 
+## What the model is sent
+
+Each question is sent with only the context it needs. This keeps answers on topic with small models and saves tokens:
+
+- **Tools.** Users without the `lab_operations.manage` permission are not offered the equipment and bench setup
+  tools. From the rest, the chatbot offers those the conversation is about, going by words in English and Vietnamese.
+  When a message does not say, all are offered, and the model can ask for the ones it misses. Set
+  `TOOL_ROUTING=false` to always offer all permitted tools.
+- **Guidelines.** Once they are longer than about a page, only the sections that match the question.
+- **History.** At most `HISTORY_MAX_TURNS` (12) user turns and about `HISTORY_MAX_TOKENS` (8000) tokens. Old tool
+  results are shortened first; old turns are dropped only when that is not enough.
+
+[docs/architecture.md](docs/architecture.md#narrowing-the-context) has the details.
+
 ## Token usage and budget
 
 Every answered message is measured: model calls, tool calls, input tokens (uncached, cache reads and cache
@@ -103,8 +157,8 @@ each. The cost is an estimate from `PRICE_*_PER_MTOK` (defaults: Claude Haiku 5.
 tokens); check it against the provider's bill.
 
 With Claude, `LLM_EFFORT` (default `low`, suited to chat) sets how much the model thinks, and
-`LLM_PROMPT_CACHE` (default on) caches the tool definitions and the conversation, so the later model calls of
-a turn read most of their input from the cache at a tenth of the price.
+`LLM_PROMPT_CACHE` (default on) caches the tool definitions, the instructions and the conversation, so later model
+calls, in the same turn and in the next ones, read most of their input from the cache at a tenth of the price.
 
 ## WebSocket protocol
 

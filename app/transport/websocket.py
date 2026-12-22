@@ -152,6 +152,8 @@ class Connection:
             clock=Clock(load_time_zone(request.time_zone)),
             model=self.services.model,
             max_turns=self.settings.HISTORY_MAX_TURNS,
+            max_history_tokens=self.settings.HISTORY_MAX_TOKENS,
+            tool_routing=self.settings.TOOL_ROUTING,
             turn_timeout=self.settings.TURN_TIMEOUT_SECONDS,
             model_settings=self.services.model_settings,
             meter=self.services.meter,

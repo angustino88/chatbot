@@ -263,7 +263,7 @@ async def test_resource_details(make_conversation, api):
     assert item["licenses"] == ["MATLAB (LIC-4)"]
     assert result["upcoming_bookings"] == ["Thu 3 Jan 2030 09:00–11:00"]
     # Detail bookings carry no owner: the summary does not guess.
-    assert result["current_booking"]["yours"] is None
+    assert "yours" not in result["current_booking"]
     assert "Booked until" in result["summary"]
     assert "BK-0099" not in str(result) and "BK-0100" not in str(result)
 

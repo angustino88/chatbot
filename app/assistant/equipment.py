@@ -42,10 +42,10 @@ GroupBy = Literal[
 ]
 # Facet dimension names of GET /labs/equipment/facets.
 FACET_DIMENSIONS = {
-    "category": "category",
-    "kind": "kind",
-    "type": "type",
-    "manufacturer": "manufacturer",
+    "category": "category_id",
+    "kind": "kind_id",
+    "type": "type_id",
+    "manufacturer": "manufacturer_id",
     "product_model": "product_model_id",
     "department": "department_id",
     "group": "group_id",

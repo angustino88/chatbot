@@ -351,6 +351,37 @@ class FacetCount(_Model):
     equipment_count: int
 
 
+class SpecDefinition(_Model):
+    """A specification product models can have, e.g. Bandwidth in MHz."""
+
+    id: int
+    name: str
+    unit: str = ""
+    value_type: Choice
+
+
+class SpecResult(_Model):
+    name: str
+    status: Choice  # matched, missed, or unknown (not recorded for this product model)
+    actual: str | None = None
+
+
+class EquipmentMatch(_Model):
+    equipment: NamedRef
+    product_model: NamedRef | None = None
+    score: float
+    is_full_match: bool
+    requirements: list[SpecResult] = Field(default_factory=list)
+    location: str = ""
+    condition: Choice | None = None
+    is_on_loan: bool = False
+
+
+class EquipmentMatchResult(_Model):
+    is_truncated: bool
+    matches: list[EquipmentMatch]
+
+
 class StatusCount(_Model):
     status: Choice
     resource_count: int

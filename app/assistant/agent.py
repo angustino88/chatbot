@@ -9,17 +9,23 @@ from __future__ import annotations
 import asyncio
 import functools
 import logging
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar
 
 from pydantic_ai import Agent, ModelRetry, RunContext
 from pydantic_ai.tools import ToolDefinition
 
 from app.labmango.client import ApiError
-from app.labmango.models import Booking, BookingCheckResult
+from app.labmango.models import (
+    Booking,
+    BookingCheckResult,
+    NamedRef,
+    SpecDefinition,
+)
 
 from . import equipment as eq
-from . import knowledge_base, resources, skills
+from . import knowledge_base, resources, skills, specs
 from .actions import PendingAction
 from .clock import describe_time_zone, humanize_minutes
 from .deps import AssistantDeps, NeedMoreTools, SessionExpired
@@ -36,6 +42,10 @@ EQUIPMENT_SCAN_PAGES = 3
 EQUIPMENT_SCAN_PAGE_SIZE = 100
 MAX_EQUIPMENT_LIST = 15
 MAX_BREAKDOWN_ROWS = 30
+MAX_MATCH_WINDOW = timedelta(days=31)
+MAX_KINDS_SEARCHED = 5
+CATALOG_PAGES = 5  # of 100 rows
+Row = TypeVar("Row")
 
 
 async def _offered_tools(
@@ -116,6 +126,9 @@ find_equipment to find units with their properties and location, and count_equip
 breakdowns. Put model numbers, manufacturer, kind, serial numbers and names in search. These tools are for \
 lab coordinators and administrators; if the backend refuses, say the user's role cannot read the equipment \
 inventory. Always state the total, and say when only part of a list is shown.
+- For equipment by what it can do or when it is free ("a 4-channel scope, at least 1 GHz, free on Friday"), use \
+find_equipment_by_specs with every specification the user gave. A near match does not meet the need: name what \
+it misses. This finds equipment; it does not reserve it, and you cannot do that either.
 - To set up a bench ("what can I put on RF Bench 7?", "is there a free scope for bench 3?"), use \
 equipment_for_bench_setup. The backend already applies the assignment rules and sorts by nearness; relay \
 its result, mention warnings, and do not filter it yourself. You cannot assign equipment; the user does \
@@ -632,14 +645,39 @@ async def list_rooms(ctx: RunContext[AssistantDeps]) -> dict[str, Any]:
 # Equipment inventory tools (lab coordinators and administrators) -------------------
 
 
+async def _all_rows(
+    read: Callable[[int], Awaitable[tuple[list[Row], int]]],
+) -> list[Row]:
+    """The rows of a paged catalog list, up to CATALOG_PAGES pages."""
+    rows: list[Row] = []
+    for number in range(1, CATALOG_PAGES + 1):
+        page, count = await read(number)
+        rows.extend(page)
+        if not page or len(rows) >= count:
+            break
+    return rows
+
+
+async def _facet_values(
+    ctx: RunContext[AssistantDeps], dimension: Literal["category", "kind"]
+) -> list[NamedRef]:
+    """The equipment categories or kinds the lab has units of."""
+    key = f"equipment_{dimension}"
+    if key not in ctx.deps.cache:
+        rows = await _all_rows(
+            lambda page: ctx.deps.client.equipment_facets(
+                eq.FACET_DIMENSIONS[dimension], page=page
+            )
+        )
+        ctx.deps.cache[key] = [r.value for r in rows if r.value]
+    return ctx.deps.cache[key]
+
+
 async def _category_id(
     ctx: RunContext[AssistantDeps], category: str
 ) -> int | dict[str, Any]:
     """The id of the equipment category named ``category``, or an error result listing them."""
-    if "equipment_categories" not in ctx.deps.cache:
-        rows, _ = await ctx.deps.client.equipment_facets("category")
-        ctx.deps.cache["equipment_categories"] = [r.value for r in rows if r.value]
-    categories = ctx.deps.cache["equipment_categories"]
+    categories = await _facet_values(ctx, "category")
     wanted = category.strip().casefold()
     exact = [c for c in categories if c.name.casefold() == wanted]
     found = exact or [c for c in categories if wanted in c.name.casefold()]
@@ -677,7 +715,7 @@ async def _equipment_filters(
         found = await _category_id(ctx, category)
         if isinstance(found, dict):
             return found
-        filters["category"] = found
+        filters["category_id"] = found
     return filters
 
 
@@ -818,6 +856,134 @@ async def count_equipment(
     if len(breakdown) > MAX_BREAKDOWN_ROWS:
         answer["note"] = (
             f"The {MAX_BREAKDOWN_ROWS} largest of {len(breakdown)} groups are shown."
+        )
+    return answer
+
+
+async def _spec_definitions(ctx: RunContext[AssistantDeps]) -> list[SpecDefinition]:
+    if "spec_definitions" not in ctx.deps.cache:
+        ctx.deps.cache["spec_definitions"] = await _all_rows(
+            lambda page: ctx.deps.client.spec_definitions(page=page)
+        )
+    return ctx.deps.cache["spec_definitions"]
+
+
+async def _kinds_named(
+    ctx: RunContext[AssistantDeps], name: str
+) -> tuple[str, list[NamedRef]] | dict[str, Any]:
+    """The equipment kinds (or the one category) called ``name``, or an error result listing the kinds."""
+    kinds = await _facet_values(ctx, "kind")
+    field, found = specs.pick_kinds(name, kinds, await _facet_values(ctx, "category"))
+    if 0 < len(found) <= MAX_KINDS_SEARCHED:
+        return field, found
+    problem = (
+        "Too many kinds of equipment match" if found else "No kind of equipment matches"
+    )
+    return {
+        "error": f"{problem} {name!r}. Use one of these if it is clearly what the user means; "
+        "otherwise ask the user.",
+        "kinds": [k.name for k in (found or kinds)][:40],
+    }
+
+
+@tool
+async def find_equipment_by_specs(
+    ctx: RunContext[AssistantDeps],
+    equipment: str | None = None,
+    needs: list[specs.SpecNeed] | None = None,
+    free_from: str | None = None,
+    free_until: str | None = None,
+    room: str | None = None,
+) -> dict[str, Any]:
+    """Find equipment by its specifications (bandwidth, channels, voltage, interface...) and by when it is free. Also answers "which oscilloscopes are free on Friday?" without any specification.
+
+    Args:
+        equipment: Kind of equipment in the lab's own words, e.g. "oscilloscope".
+        needs: The specifications, at most 10.
+        free_from: Start of the period it must be free, local time. For whole days, from 00:00.
+        free_until: End of the period, at most 31 days later. For whole days, 00:00 of the day after.
+        room: Only equipment that is in this room now.
+    """
+    needs = needs or []
+    named = bool(equipment and equipment.strip())
+    if not named and all(n.nice_to_have for n in needs):
+        raise ModelRetry("Give the kind of equipment or a specification it must have.")
+    if len(needs) > 10:
+        raise ModelRetry("Give at most 10 specifications.")
+    if bool(free_from) != bool(free_until):
+        raise ModelRetry("Give both free_from and free_until, or neither.")
+    window = _period(ctx, free_from, free_until) if free_from and free_until else None
+    if window and window[1] - window[0] > MAX_MATCH_WINDOW:
+        raise ModelRetry("The period can be at most 31 days long.")
+
+    await ctx.deps.status("Matching equipment to your needs…")
+    requirements: list[dict[str, Any]] = []
+    if needs:
+        mapped = specs.to_requirements(needs, await _spec_definitions(ctx))
+        if isinstance(mapped, dict):
+            return mapped
+        requirements = mapped
+    scopes: list[dict[str, int]] = [{}]
+    searched: list[str] = []
+    if named:
+        kinds = await _kinds_named(ctx, equipment or "")
+        if isinstance(kinds, dict):
+            return kinds
+        field, found = kinds
+        scopes, searched = [{field: k.id} for k in found], [k.name for k in found]
+    room_id = None
+    if room and room.strip():
+        place = await _room_id(ctx, room)
+        if isinstance(place, dict):
+            return place
+        room_id = place
+
+    results = await asyncio.gather(
+        *(
+            ctx.deps.client.match_equipment(
+                requirements=requirements,
+                available_from=window[0] if window else None,
+                available_until=window[1] if window else None,
+                include_near_matches=sum(r["required"] for r in requirements) > 1,
+                limit=MAX_EQUIPMENT_LIST,
+                room_id=room_id,
+                **scope,
+            )
+            for scope in scopes
+        )
+    )
+    # Each list is already ranked; merging several kinds keeps that order.
+    ranked = sorted(
+        (m for r in results for m in r.matches),
+        key=lambda m: (not m.is_full_match, -m.score, m.equipment.name),
+    )
+    shown = ranked[:MAX_EQUIPMENT_LIST]
+    answer: dict[str, Any] = {
+        "matches": [specs.match_view(m) for m in shown if m.is_full_match]
+    }
+    if near := [specs.match_view(m) for m in shown if not m.is_full_match]:
+        answer["near_matches"] = near
+    if searched:
+        answer["searched_kinds"] = searched
+    if window:
+        answer["free_during"] = ctx.deps.clock.span(*window)
+    else:
+        answer["availability"] = "Not checked: no period was given."
+    if len(ranked) > len(shown) or any(r.is_truncated for r in results):
+        answer["note"] = f"More units match; the best {len(shown)} are listed."
+    elif not answer["matches"]:
+        answer["note"] = (
+            "No unit meets everything."
+            + (
+                " Units whose specifications are not recorded in LabMango cannot match."
+                if needs
+                else ""
+            )
+            + (
+                " Units on loan count as busy until they are returned."
+                if window
+                else ""
+            )
         )
     return answer
 

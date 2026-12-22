@@ -73,6 +73,8 @@ QUESTIONS = [
     ("upcoming bookings on bench 7", STATUS),
     ("bàn nào đang trống ngay bây giờ", STATUS),
     ("location of PC-0070", EQUIPMENT),
+    ("I need 4 channels and at least 1GHz on Friday", EQUIPMENT),
+    ("cần băng thông trên 500 MHz", EQUIPMENT),
     ("which scopes can go on bench 2?", EQUIPMENT),
     ("cần những thiết bị gì để làm bài test RF", EQUIPMENT),
 ]

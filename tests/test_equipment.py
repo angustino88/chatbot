@@ -163,7 +163,7 @@ async def test_find_equipment_filters_and_category_name(make_conversation, api):
     )
     await make_conversation(script).handle("broken instruments?", no_status)
     params = route.calls.last.request.url.params
-    assert params["category"] == "2"
+    assert params["category_id"] == "2" and "category" not in params
     assert params["status"] == "broken,maintenance"
     assert params["loan_overdue"] == "true"
     assert "q" not in params and "condition" not in params

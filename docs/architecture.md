@@ -36,10 +36,11 @@ browser widget ──WebSocket──▶ transport/websocket.py   auth, heartbeat
 | Resource status: benches with lifecycle, condition, current booking and computer activity | `GET /labs/dashboard` (filters: `q`, `activity_status`, `condition`, `lifecycle_status`, `has_computing`, `is_booked`, `is_favorite`, `location`) |
 | One bench with its equipment, licenses, samples and upcoming bookings | `GET /labs/dashboard/benches/{id}` |
 | Rooms (cached per connection) | `GET /labs/dashboard/rooms` |
-| Equipment units with properties, location, loan and calibration (lab operators) | `GET /labs/equipment` (filters: `q`, `category`, `status`, `condition`, `lifecycle_state`, `on_loan`, `loan_overdue`, `assigned`) |
+| Equipment units with properties, location, loan and calibration (lab operators) | `GET /labs/equipment` (filters: `q`, `category_id`, `status`, `condition`, `lifecycle_state`, `on_loan`, `loan_overdue`, `assigned`) |
 | Equipment that can be set up on a bench, closest first, with warnings (lab operators) | `GET /labs/benches/{id}/equipment-candidates` (filters: `readiness`, `near`, `q`, `category`) |
 | Bench setup templates and their check (lab operators) | `GET /labs/bench-setup-templates?q=`, `GET /labs/bench-setup-templates/{id}/check?bench_id=` |
-| Equipment counts per category, kind, type, manufacturer, product model, department or group (lab operators) | `GET /labs/equipment/facets?dimension=` |
+| Equipment counts per category, kind, type, manufacturer, product model, department or group (lab operators) | `GET /labs/equipment/facets?dimension=` (`category_id`, `kind_id`, `type_id`, `manufacturer_id`, `product_model_id`, `department_id`, `group_id`) |
+| Equipment by specification and free time (lab operators) | `POST /labs/equipment/actions/match`; specification names from `GET /labs/equipment/reference-data/specification-definitions` |
 
 The chatbot has no rules of its own about overlaps, durations, approval or downtime. It asks the backend
 (`actions/check`) and reports the backend's own problem messages and alternatives.
@@ -73,6 +74,9 @@ else, and the model says the user's role cannot read the inventory):
   has no status dimension, so a status breakdown counts each status with a one-row list call, in parallel.
 - Category names are resolved to ids from the category facet, cached per connection. Kind, manufacturer,
   product model, serial number and name go into the backend's text search.
+
+- `find_equipment_by_specs` answers "a 4-channel scope, at least 1 GHz, free on Friday"; see
+  [Equipment by specification](#equipment-by-specification).
 
 Proposal tools: `propose_new_booking`, `propose_booking_change`, `propose_cancellation`. Each one checks
 the request with the backend. If the request can go ahead, the tool stores a `PendingAction` with a summary
@@ -157,6 +161,22 @@ lets only one turn run per session at a time, for example when a duplicated brow
 ## Backend TLS
 
 The backend's TLS certificate is verified. Use `LABMANGO_CA_BUNDLE` for a private certificate authority.
+
+## Equipment by specification
+
+`find_equipment_by_specs` calls LabMango's `POST /labs/equipment/actions/match`, which converts units, ranks,
+and leaves out units that are on loan, reserved or down in the period. `app/assistant/specs.py` only turns the
+user's words into that request:
+
+- Specification and kind names become ids from the backend's lists, cached per connection. A name that fits
+  nothing or several specifications is not guessed: the tool returns the possible names, most similar first.
+  A kind name may fit up to five kinds ("oscilloscope"); each is searched and the results are merged.
+- Near matches miss one required specification and are returned apart, each with what it misses. They are asked
+  for only with two or more required specifications; with one, the backend's near matches are every unit.
+- Without a period, availability is not checked, and the result says so.
+- `1,000` is sent back to the model, because the backend reads a comma as the decimal point.
+
+The bot does not reserve equipment.
 
 ## Bench setup
 

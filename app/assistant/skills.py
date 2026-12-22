@@ -31,6 +31,7 @@ SKILL_TOOLS: dict[str, frozenset[str]] = {
         {
             "find_equipment",
             "count_equipment",
+            "find_equipment_by_specs",
             "equipment_for_bench_setup",
             "list_setup_templates",
             "check_setup_template",
@@ -64,6 +65,7 @@ _TOPICS = {
         r"|thiet bi|dung cu|may (do|phat|hien song|phan tich)|hieu chuan|so (seri|may)|cho muon|muon\b|qua han"
         r"|bao nhieu|o dau|nguon dien"
         r"|set ?-?up|setting up|template|put on|equip\b|assembl|install|missing|kit\b|need for"
+        r"|specs?\b|specification|bandwidth|channels?\b|\d+ ?[kmgt]?hz\b|bang thong|thong so|tan so|kenh\b"
         r"|lap dat|thiet lap|bo tri|cau hinh|(ban )?mau\b|con thieu"
     ),
 }

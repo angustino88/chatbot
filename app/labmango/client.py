@@ -28,6 +28,7 @@ from .models import (
     DashboardBenchPage,
     DashboardSummary,
     Equipment,
+    EquipmentMatchResult,
     EquipmentPage,
     EquipmentStatusSummary,
     FacetCount,
@@ -36,6 +37,7 @@ from .models import (
     ProjectOption,
     SetupCheck,
     SetupTemplate,
+    SpecDefinition,
 )
 
 logger = logging.getLogger(__name__)
@@ -451,8 +453,8 @@ class LabMangoClient:
         ordering: str = "name",
         **filters: Any,
     ) -> EquipmentPage:
-        """Equipment units. Filters: q, category, kind, type, manufacturer, product_model_id, status,
-        lifecycle_state, condition, assigned, on_loan, loan_overdue (see ``openapi/labs-equipment.yml``)."""
+        """Equipment units. Filters: q, category_id, kind_id, type_id, manufacturer_id, product_model_id,
+        status, lifecycle_state, condition, assigned, on_loan, loan_overdue (see ``openapi/labs-equipment.yml``)."""
         body = await self._request(
             "GET",
             "/labs/equipment",
@@ -491,7 +493,9 @@ class LabMangoClient:
     ) -> EquipmentStatusSummary:
         return EquipmentStatusSummary.model_validate(
             await self._data(
-                "GET", "/labs/equipment/status-summary", params={"category": category}
+                "GET",
+                "/labs/equipment/status-summary",
+                params={"category_id": category},
             )
         )
 
@@ -525,6 +529,49 @@ class LabMangoClient:
         ]
         count = (body.get("meta") or {}).get("pagination", {}).get("count", len(items))
         return BenchEquipmentCandidatePage(items=items, count=count)
+
+    async def spec_definitions(
+        self, *, page: int = 1, page_size: int = 100
+    ) -> tuple[list[SpecDefinition], int]:
+        """Specifications in use, and how many there are."""
+        body = await self._request(
+            "GET",
+            "/labs/equipment/reference-data/specification-definitions",
+            params={"is_active": "true", "page": page, "page_size": page_size},
+        )
+        items = [SpecDefinition.model_validate(i) for i in body.get("data") or []]
+        return items, (body.get("meta") or {}).get("pagination", {}).get(
+            "count", len(items)
+        )
+
+    async def match_equipment(
+        self,
+        *,
+        requirements: list[dict[str, Any]],
+        available_from: datetime | None = None,
+        available_until: datetime | None = None,
+        include_near_matches: bool = False,
+        limit: int = 15,
+        **ids: int | None,
+    ) -> EquipmentMatchResult:
+        """Units in service that meet specifications, best first. Reads only; POST because of its body.
+
+        ``ids``: ``kind_id``, ``category_id``, ``room_id``. With a window, units on loan, reserved or down in it
+        are left out. The backend's near matches miss one required specification, so with only one required they
+        are every unit: ask for them with two or more.
+        """
+        body: dict[str, Any] = {
+            "requirements": requirements,
+            "include_near_matches": include_near_matches,
+            "limit": limit,
+            **{k: v for k, v in ids.items() if v is not None},
+        }
+        if available_from and available_until:
+            body["available_from"] = available_from.isoformat()
+            body["available_until"] = available_until.isoformat()
+        return EquipmentMatchResult.model_validate(
+            await self._data("POST", "/labs/equipment/actions/match", json=body)
+        )
 
     async def setup_templates(
         self, *, q: str | None = None, page_size: int = 20

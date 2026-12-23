@@ -17,8 +17,8 @@ browser widget ──WebSocket──▶ transport/websocket.py   auth, heartbeat
 | Package | Responsibility |
 | --- | --- |
 | `app/labmango` | Typed async client for the LabMango API. Unwraps the `{data, meta}` envelope and raises `ApiError(status, code, message, details, request_id)` for the `{error}` envelope. `BackendUnavailable` covers network failures and timeouts. |
-| `app/assistant` | The agent, its instructions and tools (`agent.py`), the chat model for the configured provider (`llm.py`), the per-turn dependencies (`deps.py`), pending write actions (`actions.py`) and the user's time zone (`clock.py`). |
-| `app/conversation` | The turn engine (`engine.py`), session persistence (`store.py`, Redis or in-memory), and token measurement and budget (`usage.py`). |
+| `app/assistant` | The agent, its instructions and tools (`agent.py`), which tools a turn offers (`skills.py`), guideline search (`knowledge_base.py`), text matching (`text.py`), the chat model for the configured endpoints (`llm.py`), the per-turn dependencies (`deps.py`), pending write actions (`actions.py`) and the user's time zone (`clock.py`). |
+| `app/conversation` | The turn engine (`engine.py`), the history kept between turns (`history.py`), session persistence (`store.py`, Redis or in-memory), and token measurement and budget (`usage.py`). |
 | `app/transport` | WebSocket protocol models, the connection loop, and the `Services` container built at startup. |
 
 ## Backend endpoints used
@@ -36,10 +36,11 @@ browser widget ──WebSocket──▶ transport/websocket.py   auth, heartbeat
 | Resource status: benches with lifecycle, condition, current booking and computer activity | `GET /labs/dashboard` (filters: `q`, `activity_status`, `condition`, `lifecycle_status`, `has_computing`, `is_booked`, `is_favorite`, `location`) |
 | One bench with its equipment, licenses, samples and upcoming bookings | `GET /labs/dashboard/benches/{id}` |
 | Rooms (cached per connection) | `GET /labs/dashboard/rooms` |
-| Equipment units with properties, location, loan and calibration (lab operators) | `GET /labs/equipment` (filters: `q`, `category`, `status`, `condition`, `lifecycle_state`, `on_loan`, `loan_overdue`, `assigned`) |
+| Equipment units with properties, location, loan and calibration (lab operators) | `GET /labs/equipment` (filters: `q`, `category_id`, `status`, `condition`, `lifecycle_state`, `on_loan`, `loan_overdue`, `assigned`) |
 | Equipment that can be set up on a bench, closest first, with warnings (lab operators) | `GET /labs/benches/{id}/equipment-candidates` (filters: `readiness`, `near`, `q`, `category`) |
 | Bench setup templates and their check (lab operators) | `GET /labs/bench-setup-templates?q=`, `GET /labs/bench-setup-templates/{id}/check?bench_id=` |
-| Equipment counts per category, kind, type, manufacturer, product model, department or group (lab operators) | `GET /labs/equipment/facets?dimension=` |
+| Equipment counts per category, kind, type, manufacturer, product model, department or group (lab operators) | `GET /labs/equipment/facets?dimension=` (`category_id`, `kind_id`, `type_id`, `manufacturer_id`, `product_model_id`, `department_id`, `group_id`) |
+| Equipment by specification and free time (lab operators) | `POST /labs/equipment/actions/match`; specification names from `GET /labs/equipment/reference-data/specification-definitions` |
 
 The chatbot has no rules of its own about overlaps, durations, approval or downtime. It asks the backend
 (`actions/check`) and reports the backend's own problem messages and alternatives.
@@ -74,6 +75,9 @@ else, and the model says the user's role cannot read the inventory):
 - Category names are resolved to ids from the category facet, cached per connection. Kind, manufacturer,
   product model, serial number and name go into the backend's text search.
 
+- `find_equipment_by_specs` answers "a 4-channel scope, at least 1 GHz, free on Friday"; see
+  [Equipment by specification](#equipment-by-specification).
+
 Proposal tools: `propose_new_booking`, `propose_booking_change`, `propose_cancellation`. Each one checks
 the request with the backend. If the request can go ahead, the tool stores a `PendingAction` with a summary
 built from backend data (bench and project names are looked up, never taken from the model) and a fresh
@@ -81,6 +85,45 @@ idempotency key. If not, it returns the problems and alternatives to the model.
 
 Backend errors in a tool become a tool result that the model explains. A `401` ends the turn with
 `SessionExpired`, which the transport turns into `auth_error TOKEN_EXPIRED`.
+
+## Narrowing the context
+
+`skills.py`, `knowledge_base.py` and `history.py` decide what the model sees. They are plain code: no extra model
+call, no embedding service, and the same input always gives the same result.
+
+**Tools.** Tools that only some questions need are grouped into skills: `status` (lists by status, bench details,
+rooms, overview) and `equipment` (inventory and bench setup). All others are always offered. For each turn:
+
+1. Skills whose LabMango permission the user lacks (`effective_permissions` in `GET /users/me`) are left out. This
+   only spares the model a useless call; the backend still authorizes every request. If the backend reports no
+   permissions, nothing is left out.
+2. Words in the message turn skills on. The set is stored in the session and only grows until `/menu`, because a
+   changed tool list restarts the provider's prompt cache. Until a message says what it is about, every permitted
+   tool is offered.
+3. A narrowed model also has `load_more_tools`. Calling it stops the run, and the engine starts the turn again with
+   every permitted tool. This is safe because tools only read or propose. The calls of both runs count towards the
+   turn's limits.
+
+To add a tool to a skill, list it in `SKILL_TOOLS`; to teach the router a word, extend `_TOPICS` and add the
+question to `QUESTIONS` in `tests/test_context.py`.
+
+**Guidelines.** `read_lab_guidelines` takes key words. Guidelines up to 4,000 characters in total are returned
+whole. Longer ones are split at their headings and ranked with BM25; the best 4 sections are returned, or the list
+of section titles when none matches.
+
+**Names.** When no bench has the name the user typed, the tools add `did_you_mean` with similar names of benches in
+service (the first 300, cached per connection). Names with other numbers are never suggested, and the model must
+ask, not choose.
+
+**Results.** Empty fields are left out of every tool result.
+
+**History.** See "Sessions".
+
+**A prompt that stays the same.** Tools, instructions and earlier messages do not change between model calls unless
+a skill is added or the history is shortened. The provider's cache depends on it. So does Claude: it ties its
+reasoning to the exact prompt before it, and may refuse a request that replays reasoning after a change. This is
+why the current time is part of the question and not of the instructions, why the tools are fixed for a whole turn,
+and why reasoning is removed from the history when a turn ends.
 
 ## The confirmation gate
 
@@ -99,19 +142,41 @@ The write runs in the engine, not in a tool. Nothing the model outputs can carry
 The model reads and writes local wall-clock times (`2030-01-02T14:00`) in the user's zone, the IANA
 `time_zone` from the auth frame. `Clock` turns these into offset-aware
 RFC 3339 times for the API, and API times back into text like "Tue 16 Dec 14:00–16:00". The current time
-is part of the instructions, which are rebuilt on every turn and never stored in history.
+is the first line of each question, added by the engine.
 
 ## Sessions
 
 The key is `chatbot:session:{user_id}:{tab_id}`. It includes the authenticated user, so a tab id
-alone never reaches another user's conversation. The state holds the model history (trimmed to
-`HISTORY_MAX_TURNS` user turns, cut only at user prompts so tool calls stay paired), the pending action and
-the last bot message, which is replayed on reconnect. A Redis lock (`SET NX PX` with a token-checked release)
+alone never reaches another user's conversation. The state holds the model history, the skills in use, the
+pending action and the last bot message, which is replayed on reconnect.
+
+`history.fit` keeps the history within `HISTORY_MAX_TURNS` user turns and an estimated `HISTORY_MAX_TOKENS`. Over
+the token budget, it first shortens the tool results of older turns to names, codes, ids, times and at most 5 rows,
+then drops the oldest turns. It cuts only at user prompts, so tool calls stay paired, and well below the
+limits, so the next turns leave the history unchanged.
+
+A Redis lock (`SET NX PX` with a token-checked release)
 lets only one turn run per session at a time, for example when a duplicated browser tab shares a tab id.
 
 ## Backend TLS
 
 The backend's TLS certificate is verified. Use `LABMANGO_CA_BUNDLE` for a private certificate authority.
+
+## Equipment by specification
+
+`find_equipment_by_specs` calls LabMango's `POST /labs/equipment/actions/match`, which converts units, ranks,
+and leaves out units that are on loan, reserved or down in the period. `app/assistant/specs.py` only turns the
+user's words into that request:
+
+- Specification and kind names become ids from the backend's lists, cached per connection. A name that fits
+  nothing or several specifications is not guessed: the tool returns the possible names, most similar first.
+  A kind name may fit up to five kinds ("oscilloscope"); each is searched and the results are merged.
+- Near matches miss one required specification and are returned apart, each with what it misses. They are asked
+  for only with two or more required specifications; with one, the backend's near matches are every unit.
+- Without a period, availability is not checked, and the result says so.
+- `1,000` is sent back to the model, because the backend reads a comma as the decimal point.
+
+The bot does not reserve equipment.
 
 ## Bench setup
 

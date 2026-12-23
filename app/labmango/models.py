@@ -38,10 +38,18 @@ class CurrentUser(_Model):
     username: str
     display_name: str = ""
     effective_roles: dict[str, list[str]] = Field(default_factory=dict)
+    effective_permissions: dict[str, list[Choice]] | None = None
 
     @property
     def name(self) -> str:
         return self.display_name or self.username
+
+    @property
+    def lab_permissions(self) -> frozenset[str] | None:
+        """Codes such as ``lab_operations.manage``; None when the backend did not report them."""
+        if self.effective_permissions is None:
+            return None
+        return frozenset(p.value for p in self.effective_permissions.get("labs", []))
 
 
 # Bookings ---------------------------------------------------------------------
@@ -341,6 +349,37 @@ class FacetCount(_Model):
 
     value: NamedRef | None = None
     equipment_count: int
+
+
+class SpecDefinition(_Model):
+    """A specification product models can have, e.g. Bandwidth in MHz."""
+
+    id: int
+    name: str
+    unit: str = ""
+    value_type: Choice
+
+
+class SpecResult(_Model):
+    name: str
+    status: Choice  # matched, missed, or unknown (not recorded for this product model)
+    actual: str | None = None
+
+
+class EquipmentMatch(_Model):
+    equipment: NamedRef
+    product_model: NamedRef | None = None
+    score: float
+    is_full_match: bool
+    requirements: list[SpecResult] = Field(default_factory=list)
+    location: str = ""
+    condition: Choice | None = None
+    is_on_loan: bool = False
+
+
+class EquipmentMatchResult(_Model):
+    is_truncated: bool
+    matches: list[EquipmentMatch]
 
 
 class StatusCount(_Model):

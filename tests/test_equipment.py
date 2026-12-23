@@ -163,7 +163,7 @@ async def test_find_equipment_filters_and_category_name(make_conversation, api):
     )
     await make_conversation(script).handle("broken instruments?", no_status)
     params = route.calls.last.request.url.params
-    assert params["category"] == "2"
+    assert params["category_id"] == "2" and "category" not in params
     assert params["status"] == "broken,maintenance"
     assert params["loan_overdue"] == "true"
     assert "q" not in params and "condition" not in params
@@ -359,7 +359,7 @@ async def test_bench_setup_uses_backend_rules_and_relays_rows(make_conversation,
     assert first["now_at"] == "station Station A, room Room 101"
     assert first["product_model"] == "DSOX1204G"
     assert "warnings" not in first
-    assert second["nearness"] == "no recorded place" and second["now_at"] is None
+    assert second["nearness"] == "no recorded place" and "now_at" not in second
 
 
 async def test_bench_setup_with_problems_shows_warnings(make_conversation, api):

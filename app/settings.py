@@ -1,10 +1,15 @@
 """Runtime configuration, read from the environment or a local ``.env`` file."""
 
+import json
 from functools import lru_cache
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+# Request fields the chatbot itself fills in.
+RESERVED_BODY_FIELDS = {"model", "messages", "system", "tools", "tool_choice", "stream"}
 
 
 class Settings(BaseSettings):
@@ -105,13 +110,33 @@ class Settings(BaseSettings):
         ge=256,
         description="Cap on one model response, thinking included",
     )
-    LLM_EFFORT: Literal["low", "medium", "high"] = Field(
+    LLM_EFFORT: Literal["off", "low", "medium", "high"] = Field(
         default="low",
-        description="Anthropic only: how much the model thinks. low suits chat and short tool tasks",
+        description="Anthropic only: how much the model thinks. low suits chat and short tool tasks; "
+        "off sends no effort, for models that do not know the setting (Claude Haiku 4.5)",
     )
     LLM_PROMPT_CACHE: bool = Field(
         default=True,
         description="Anthropic only: cache the tool definitions and the conversation between calls",
+    )
+
+    # Endpoints that are only nearly compatible -----------------------------------
+    LLM_MAX_TOKENS_FIELD: Literal["max_completion_tokens", "max_tokens"] = Field(
+        default="max_completion_tokens",
+        description="openai only: request field for the output cap; many self-hosted servers know only max_tokens",
+    )
+    LLM_STRICT_TOOLS: bool = Field(
+        default=True,
+        description="openai only: false leaves out the strict flag of tool definitions, for servers that refuse it",
+    )
+    LLM_EXTRA_BODY: dict[str, Any] = Field(
+        default_factory=dict,
+        description='JSON object of extra request body fields, e.g. {"chat_template_kwargs": {"thinking": false}}',
+    )
+    # A second endpoint, used while the first one is down ---------------------------
+    LLM_FALLBACK: SecretStr | None = Field(
+        default=None,
+        description="JSON object with the second endpoint's own LLM_*, MODEL_NAME and PROXY_URL settings",
     )
 
     # Token budget (0 turns a limit off) ---------------------------------------
@@ -154,7 +179,19 @@ class Settings(BaseSettings):
     # Conversation ------------------------------------------------------------
     SESSION_TTL_SECONDS: int = Field(default=1800, ge=60)
     HISTORY_MAX_TURNS: int = Field(
-        default=12, ge=1, description="User turns of model history kept per session"
+        default=12,
+        ge=1,
+        description="Most user turns of model history kept per session",
+    )
+    HISTORY_MAX_TOKENS: int = Field(
+        default=8000,
+        ge=0,
+        description="Estimated tokens of history sent with a message; older tool results are shortened "
+        "first, then old turns dropped (0 turns the limit off)",
+    )
+    TOOL_ROUTING: bool = Field(
+        default=True,
+        description="Offer the model only the tools the conversation is about; it can ask for the rest",
     )
     TURN_TIMEOUT_SECONDS: float = Field(default=90.0, gt=0)
 
@@ -203,7 +240,35 @@ class Settings(BaseSettings):
             )
         if self.LLM_CLIENT_KEY and not self.LLM_CLIENT_CERT:
             raise ValueError("LLM_CLIENT_KEY needs LLM_CLIENT_CERT")
+        if reserved := RESERVED_BODY_FIELDS & set(self.LLM_EXTRA_BODY):
+            raise ValueError(f"LLM_EXTRA_BODY cannot set {', '.join(sorted(reserved))}")
+        self.fallback_endpoint()  # a mistake in it stops the start, not the first outage
         return self
+
+    def fallback_endpoint(self) -> "Settings | None":
+        """Settings of the second endpoint. It never inherits the first one's keys, URL or headers."""
+        if not self.LLM_FALLBACK or not self.LLM_FALLBACK.get_secret_value().strip():
+            return None
+        try:
+            values = json.loads(self.LLM_FALLBACK.get_secret_value())
+        except ValueError:
+            values = None
+        if not isinstance(values, dict):
+            raise ValueError("LLM_FALLBACK must be a JSON object")
+        known = {
+            name
+            for name in Settings.model_fields
+            if name.startswith("LLM_") or name in {"MODEL_NAME", "PROXY_URL"}
+        } - {"LLM_FALLBACK"}
+        if unknown := set(values) - known:
+            raise ValueError(
+                f"LLM_FALLBACK has unknown settings: {', '.join(sorted(unknown))}"
+            )
+        limits = {
+            "LLM_TIMEOUT_SECONDS": self.LLM_TIMEOUT_SECONDS,
+            "LLM_MAX_OUTPUT_TOKENS": self.LLM_MAX_OUTPUT_TOKENS,
+        }
+        return _EndpointSettings(**{**limits, **values})
 
     @property
     def llm_oauth(self) -> bool:
@@ -214,6 +279,14 @@ class Settings(BaseSettings):
         if self.LABMANGO_CA_BUNDLE:
             return self.LABMANGO_CA_BUNDLE
         return self.LABMANGO_TLS_VERIFY
+
+
+class _EndpointSettings(Settings):
+    """Settings from explicit values only: the environment describes the first endpoint."""
+
+    @classmethod
+    def settings_customise_sources(cls, settings_cls, init_settings, **_):  # type: ignore[override]
+        return (init_settings,)
 
 
 @lru_cache(maxsize=1)

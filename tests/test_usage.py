@@ -204,6 +204,7 @@ def test_anthropic_model_settings():
         "max_tokens": 4096,
         "anthropic_effort": "low",
         "anthropic_cache_tool_definitions": True,
+        "anthropic_cache_instructions": True,
         "anthropic_cache_messages": True,
     }
     no_cache = build_chat_model(settings.model_copy(update={"LLM_PROMPT_CACHE": False}))

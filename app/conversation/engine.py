@@ -28,10 +28,17 @@ from pydantic_ai.usage import RunUsage
 from app.assistant import actions
 from app.assistant.agent import agent
 from app.assistant.clock import Clock
-from app.assistant.deps import AssistantDeps, SessionExpired, StatusCallback
+from app.assistant.deps import (
+    AssistantDeps,
+    NeedMoreTools,
+    SessionExpired,
+    StatusCallback,
+)
+from app.assistant.skills import allowed_skills, next_skills
 from app.labmango.client import ApiError, LabMangoClient
 from app.labmango.models import CurrentUser
 
+from . import history
 from .store import SessionState, SessionStore
 from .usage import (
     Budget,
@@ -81,19 +88,6 @@ def greeting(user: CurrentUser) -> dict[str, Any]:
     )
 
 
-def trim_history(messages: list[ModelMessage], max_turns: int) -> list[ModelMessage]:
-    """Keep the last ``max_turns`` user turns. Cuts only before a user prompt, so tool calls stay paired."""
-    starts = [
-        i
-        for i, msg in enumerate(messages)
-        if isinstance(msg, ModelRequest)
-        and any(isinstance(p, UserPromptPart) for p in msg.parts)
-    ]
-    if len(starts) <= max_turns:
-        return messages
-    return messages[starts[-max_turns] :]
-
-
 @dataclass
 class Conversation:
     key: str
@@ -103,6 +97,8 @@ class Conversation:
     clock: Clock
     model: Model
     max_turns: int = 12
+    max_history_tokens: int = 8000
+    tool_routing: bool = True
     turn_timeout: float = 90.0
     model_settings: ModelSettings | None = None
     meter: UsageMeter = field(default_factory=lambda: UsageMeter(MemoryCounters()))
@@ -195,21 +191,24 @@ class Conversation:
 
     def _history(self, state: SessionState) -> list[ModelMessage]:
         try:
-            return list(ModelMessagesTypeAdapter.validate_json(state.history))
+            # Cleaned here too: a session stored by an earlier version may still hold reasoning.
+            return history.clean(ModelMessagesTypeAdapter.validate_json(state.history))
         except ValueError:
             logger.warning("Dropping unreadable history for %s", self.key)
             return []
 
     def _set_history(self, state: SessionState, messages: list[ModelMessage]) -> None:
-        trimmed = trim_history(messages, self.max_turns)
-        state.history = ModelMessagesTypeAdapter.dump_json(trimmed).decode()
+        kept = history.fit(
+            messages, max_turns=self.max_turns, max_tokens=self.max_history_tokens
+        )
+        state.history = ModelMessagesTypeAdapter.dump_json(kept).decode()
 
     def _record(self, state: SessionState, user_text: str, reply: str) -> None:
         """Add an exchange the agent did not run (a button press) so later turns know about it."""
-        history = self._history(state)
-        history.append(ModelRequest(parts=[UserPromptPart(content=user_text)]))
-        history.append(ModelResponse(parts=[TextPart(content=reply)]))
-        self._set_history(state, history)
+        messages = self._history(state)
+        messages.append(ModelRequest(parts=[UserPromptPart(content=user_text)]))
+        messages.append(ModelResponse(parts=[TextPart(content=reply)]))
+        self._set_history(state, messages)
 
     async def _confirm(
         self,
@@ -233,6 +232,17 @@ class Conversation:
         self._record(state, actions.CONFIRM, reply)
         return await self._finish(state, bot_message(reply, is_complete=True))
 
+    def _choose_skills(self, state: SessionState, text: str) -> frozenset[str]:
+        allowed = allowed_skills(self.user.lab_permissions)
+        if not self.tool_routing:
+            return allowed
+        active = None if state.skills is None else frozenset(state.skills)
+        chosen = next_skills(active, text)
+        if chosen is None:
+            return allowed
+        state.skills = sorted(chosen)
+        return chosen & allowed
+
     async def _run_agent(self, state: SessionState, text: str, status: StatusCallback):
         user_today = await self.meter.user_today(self.user.id)
         refusal = self.budget.refusal(user_today, await self.meter.everyone_today())
@@ -243,29 +253,49 @@ class Conversation:
             )
             return await self._finish(state, bot_message(BUDGET_REACHED[refusal]))
 
-        deps = AssistantDeps(
-            client=self.client,
-            user=self.user,
-            clock=self.clock,
-            status=status,
-            cache=self.cache,
-        )
+        # The time goes with the question, not into the instructions, which must stay the same.
+        prompt = f"[{self.clock.now():%A %Y-%m-%d %H:%M}]\n{text}"
+        messages = self._history(state)
+        limits = self.budget.usage_limits(user_today)
+
+        async def run(skills: frozenset[str]):
+            deps = AssistantDeps(
+                client=self.client,
+                user=self.user,
+                clock=self.clock,
+                status=status,
+                cache=self.cache,
+                skills=skills,
+            )
+            result = await agent.run(
+                prompt,
+                deps=deps,
+                model=self.model,
+                model_settings=self.model_settings,
+                message_history=messages,
+                usage_limits=limits,
+                usage=usage,
+            )
+            return deps, result
+
+        async def run_with_enough_tools():
+            skills = self._choose_skills(state, text)
+            try:
+                return await run(skills)
+            except NeedMoreTools:
+                # From the start, not in the middle: a tool list must not change under a running turn.
+                logger.info("Tools %s were not enough", sorted(skills) or "core")
+                everything = allowed_skills(self.user.lab_permissions)
+                state.skills = sorted(everything)
+                return await run(everything)
+
         usage = RunUsage()
         outcome: Outcome = "error"
         started = time.perf_counter()
         await status("Thinking…")
         try:
-            result = await asyncio.wait_for(
-                agent.run(
-                    text,
-                    deps=deps,
-                    model=self.model,
-                    model_settings=self.model_settings,
-                    message_history=self._history(state),
-                    usage_limits=self.budget.usage_limits(user_today),
-                    usage=usage,
-                ),
-                timeout=self.turn_timeout,
+            deps, result = await asyncio.wait_for(
+                run_with_enough_tools(), timeout=self.turn_timeout
             )
             outcome = "ok"
         except SessionExpired:

@@ -38,6 +38,8 @@ class SessionState(BaseModel):
     user_id: int
     history: str = "[]"  # pydantic-ai ModelMessagesTypeAdapter JSON
     pending: PendingAction | None = None
+    # Tool groups the conversation has needed so far (app/assistant/skills.py); None until it is clear.
+    skills: list[str] | None = None
     last_bot: dict[str, Any] | None = None
 
 

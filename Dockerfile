@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
 
 # Stage 1: Builder
-FROM python:3.11.6-slim-bullseye AS builder
+FROM python:3.14-slim-trixie AS builder
 
 # Import the uv binary directly from the official image
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
@@ -28,7 +28,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 COPY ./app ./app
 
 # Stage 2: Runtime
-FROM python:3.11.6-slim-bullseye AS runtime
+FROM python:3.14-slim-trixie AS runtime
 
 # Enforce Python environment variables
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -37,8 +37,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     APP_MODULE="app.main:app" \
     PORT=8080
 
-# Install tini for proper PID 1 signal handling and zombie process reaping
-RUN apt-get update && apt-get install -y --no-install-recommends tini \
+# tini: proper PID 1 signal handling and zombie process reaping.
+# tzdata-legacy: Debian 13 split the old zone names (Canada/Pacific, Asia/Saigon) out of tzdata.
+RUN apt-get update && apt-get install -y --no-install-recommends tini tzdata-legacy \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 

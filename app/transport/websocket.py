@@ -65,7 +65,7 @@ class Connection:
             await self.send(
                 AuthError(message=message, error_code=error_code).model_dump()
             )
-        except (WebSocketDisconnect, RuntimeError):
+        except WebSocketDisconnect, RuntimeError:
             pass
         await self.close(close_code)
 
@@ -106,7 +106,7 @@ class Connection:
                 "No authentication message received.", "AUTH_TIMEOUT", CLOSE_BAD_AUTH
             )
             return None
-        except (ValidationError, ValueError, TypeError):
+        except ValidationError, ValueError, TypeError:
             await self.reject(
                 "Expected {type: 'auth', token, tab_id, time_zone} as the first message.",
                 "INVALID_AUTH_FORMAT",
@@ -173,7 +173,7 @@ class Connection:
             while True:
                 await asyncio.sleep(self.settings.HEARTBEAT_INTERVAL_SECONDS)
                 await self.send(PING)
-        except (asyncio.CancelledError, WebSocketDisconnect, RuntimeError):
+        except asyncio.CancelledError, WebSocketDisconnect, RuntimeError:
             return
 
     async def _loop(self, conversation: Conversation) -> None:

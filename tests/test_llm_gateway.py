@@ -342,16 +342,20 @@ def pki(tmp_path_factory):
         subprocess.run(["openssl", *args], cwd=d, check=True, capture_output=True)
 
     run("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-        "-keyout", "ca.key", "-out", "ca.pem", "-subj", "/CN=test-ca")  # fmt: skip
-    (d / "server.ext").write_text("subjectAltName=IP:127.0.0.1,DNS:localhost\n")
-    for name, cn, ext in (
-        ("server", "127.0.0.1", ["-extfile", "server.ext"]),
-        ("client", "chatbot", []),
-    ):
+        "-keyout", "ca.key", "-out", "ca.pem", "-subj", "/CN=test-ca",
+        "-addext", "keyUsage=critical,keyCertSign,cRLSign")  # fmt: skip
+    # Python 3.13+ verifies strictly (RFC 5280): CA key usage and authority key identifiers are required.
+    key_ids = "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n"
+    (d / "client.ext").write_text(key_ids)
+    (d / "server.ext").write_text(
+        f"{key_ids}subjectAltName=IP:127.0.0.1,DNS:localhost\n"
+    )
+    for name, cn in (("server", "127.0.0.1"), ("client", "chatbot")):
         run("req", "-newkey", "rsa:2048", "-nodes", "-keyout", f"{name}.key",
             "-out", f"{name}.csr", "-subj", f"/CN={cn}")  # fmt: skip
         run("x509", "-req", "-in", f"{name}.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
-            "-CAcreateserial", "-days", "1", "-out", f"{name}.pem", *ext)  # fmt: skip
+            "-CAcreateserial", "-days", "1", "-out", f"{name}.pem",
+            "-extfile", f"{name}.ext")  # fmt: skip
     return d
 
 
@@ -385,7 +389,7 @@ async def mtls_gateway(pki, monkeypatch):
                 + body
             )
             await writer.drain()
-        except (ssl.SSLError, ConnectionError, asyncio.IncompleteReadError):
+        except ssl.SSLError, ConnectionError, asyncio.IncompleteReadError:
             pass
         finally:
             writer.close()

@@ -160,7 +160,8 @@ lets only one turn run per session at a time, for example when a duplicated brow
 
 ## Backend TLS
 
-The backend's TLS certificate is verified. Use `LABMANGO_CA_BUNDLE` for a private certificate authority.
+The backend's TLS certificate is verified. Use `LABMANGO_CA_BUNDLE` for a private certificate authority. The
+certificates must follow RFC 5280 (README, "Company LLM gateway").
 
 ## Equipment by specification
 

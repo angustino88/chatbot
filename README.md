@@ -33,7 +33,7 @@ user, so the backend applies that user's permissions. Conversation state lives i
 | WebSocket (via Nginx) | `ws://localhost:1306/ws/booking` |
 | Health check | `http://localhost:1305/health` |
 
-Local development without Docker needs Python 3.10+, [uv](https://docs.astral.sh/uv/) and a Redis server:
+Local development without Docker needs Python 3.14+, [uv](https://docs.astral.sh/uv/) and a Redis server:
 
 ```bash
 uv sync
@@ -99,6 +99,11 @@ Then describe what the gateway expects:
 | `LLM_OAUTH_TOKEN_URL`, `LLM_OAUTH_CLIENT_ID`, `LLM_OAUTH_CLIENT_SECRET` | OAuth 2.0 client credentials: the chatbot fetches a token and sends it as `Authorization: Bearer` | `https://login.microsoftonline.com/<tenant>/oauth2/v2.0/token` |
 | `LLM_OAUTH_SCOPE`, `LLM_OAUTH_AUDIENCE` | What the token is for, as the identity provider expects it | `api://llm-gateway/.default` |
 | `LLM_OAUTH_CLIENT_AUTH` | `body` (default) sends the client id and secret as form fields, `basic` as HTTP Basic | `basic` |
+
+A company CA must follow RFC 5280, because Python 3.13 and later check it strictly: the CA certificate needs
+`keyUsage` with certificate signing and critical `basicConstraints`, and the gateway's certificate needs an
+authority key identifier. Otherwise every request fails with `CERTIFICATE_VERIFY_FAILED`; `uv run python -m app.llm_check` shows it for
+the gateway. The same rules apply to `LABMANGO_CA_BUNDLE`.
 
 Azure OpenAI, for example: `LLM_PROVIDER=openai`,
 `LLM_BASE_URL=https://<resource>.openai.azure.com/openai/deployments/<deployment>`, `LLM_AUTH_HEADER=api-key`,

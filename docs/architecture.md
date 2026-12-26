@@ -19,7 +19,7 @@ browser widget ──WebSocket──▶ transport/websocket.py   auth, heartbeat
 | `app/labmango` | Typed async client for the LabMango API. Unwraps the `{data, meta}` envelope and raises `ApiError(status, code, message, details, request_id)` for the `{error}` envelope. `BackendUnavailable` covers network failures and timeouts. |
 | `app/assistant` | The agent, its instructions and tools (`agent.py`), which tools a turn offers (`skills.py`), the lab documents (`documents.py` reads the files, `knowledge_base.py` searches them), text matching (`text.py`), the chat model for the configured endpoints (`llm.py`), the per-turn dependencies (`deps.py`), pending write actions (`actions.py`) and the user's time zone (`clock.py`). |
 | `app/conversation` | The turn engine (`engine.py`), the history kept between turns (`history.py`), session persistence (`store.py`, Redis or in-memory), and token measurement and budget (`usage.py`). |
-| `app/transport` | WebSocket protocol models, the connection loop, and the `Services` container built at startup. |
+| `app/transport` | WebSocket protocol models, the connection loop, the document endpoints for administrators, and the `Services` container built at startup. |
 
 ## Backend endpoints used
 
@@ -164,10 +164,17 @@ The backend's TLS certificate is verified. Use `LABMANGO_CA_BUNDLE` for a privat
 
 ## Lab documents
 
-`KNOWLEDGE_DIR` is a folder of Markdown, text, Word and PDF files. `KnowledgeBase` reads it at startup. Each question
-to it compares modification times and sizes, and reads only new and changed files, in a thread. A file that cannot be
-used is skipped with a reason; it never stops the others. If the whole folder disappears, the last documents stay in
-use. A `KNOWLEDGE_DIR` that does not exist at startup stops the start.
+`KnowledgeBase` reads Markdown, text, Word and PDF files from two folders: `KNOWLEDGE_DIR`, kept by whoever runs the
+server, and `KNOWLEDGE_UPLOAD_DIR`, written by lab administrators. It reads them at startup. Each question to it
+compares modification times and sizes, and reads only new and changed files, in a thread. A file that cannot be
+used is skipped with a reason; it never stops the others. If a whole folder disappears, its last documents stay in
+use. A `KNOWLEDGE_DIR` that does not exist, or an upload folder that is not writable, stops the start.
+
+**Uploads** (`app/transport/documents.py`). The permission is checked before the body is read. The body goes to a hidden
+file, at most 20 MB, and is read once; only if that works is it renamed over the target, so a broken file never
+replaces a good one. Names with a path, control characters or a leading dot are refused. The log records who
+uploaded or deleted what; there is no version history. The container runs one worker; several hosts would need a
+shared volume.
 
 - Every result names its document and its section or page, and the instructions tell the model to cite it, to answer
   only from the text, and to say when the documents do not cover a question. This is an instruction, not a check
@@ -178,7 +185,7 @@ use. A `KNOWLEDGE_DIR` that does not exist at startup stops the start.
 - `read_lab_document` lists the documents, or returns one in parts of about 12,000 characters.
 - Word files are read from their XML, because python-docx leaves out content controls and tracked insertions. Two
   documents with the same title get their file name added.
-- There are no permissions per document: every user of the assistant can read the whole folder.
+- There are no permissions per document: every user of the assistant can read all of them.
 
 ## Equipment by specification
 

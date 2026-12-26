@@ -120,14 +120,21 @@ The assistant answers questions about policies, rules, safety and procedures ("m
 the laser safety rules") only from documents you provide, and names the document and the section or page. When
 they do not cover a question, it is told to say so.
 
-1. Put the approved documents in one folder. Subfolders are included.
-2. Set `KNOWLEDGE_DIR` in `.env` to that folder. The compose files mount it read-only.
-3. Check what the assistant can read, and what it finds for some key words:
+There are two ways to provide them, and both can be used together:
 
-   ```bash
-   uv run python -m app.knowledge_check "visitor badge"
-   docker compose -f docker-compose.dev.yml exec app python -m app.knowledge_check "visitor badge"
-   ```
+- **Upload in LabMango.** Lab Administrators (permission `workbook.import`) add, replace and delete documents on the
+  page **Assistant documents**. It needs `KNOWLEDGE_UPLOAD_DIR`, a writable folder that the compose files set to the
+  volume `knowledge_uploads` (back it up), and `CORS_ALLOWED_ORIGINS`, the address of the web app. A file is
+  checked first: one that cannot be read is refused and never replaces the version in use.
+- **A folder on the server.** Set `KNOWLEDGE_DIR` in `.env` to it. Subfolders are included, and the compose files mount
+  it read-only. The page lists these files but cannot change them.
+
+Check what the assistant can read, and what it finds for some key words:
+
+```bash
+uv run python -m app.knowledge_check "visitor badge"
+docker compose -f docker-compose.dev.yml exec app python -m app.knowledge_check "visitor badge"
+```
 
 New, changed and removed files count from the next question on; no restart is needed.
 
@@ -141,11 +148,22 @@ New, changed and removed files count from the next question on; no restart is ne
 Other files (`.doc` too), files over 20 MB, and damaged or password-protected files are skipped with the reason, in the log
 and in the check. Clear headings give better answers and sources.
 
-**Who can read them:** every user of the assistant can ask about everything in the folder, and the text goes to the
+**Who can read them:** every user of the assistant can ask about every document, and the text goes to the
 configured LLM provider. Leave out documents that are not meant for all of them.
 
-Without `KNOWLEDGE_DIR` the assistant uses the examples in [app/assistant/knowledge](app/assistant/knowledge). They
-are not real policies: set your own folder before deployment.
+While there is no document in either place, the assistant uses the examples in
+[app/assistant/knowledge](app/assistant/knowledge). They are not real policies: add your own before deployment.
+
+### Document endpoints
+
+The web app calls these with the user's LabMango access token as `Authorization: Bearer`. The chatbot asks LabMango
+who that is on every request and answers `403` without `workbook.import`. Errors are `{"error": {"code", "message"}}`.
+
+| Request | Result |
+| --- | --- |
+| `GET /knowledge/documents` | `{"data": {documents, can_upload, max_file_bytes, accepted_extensions}}` |
+| `PUT /knowledge/documents/{name}?replace=false` | The body is the file. `409 document_exists` unless `replace=true`; `422 document_unusable` with the reason when it cannot be read |
+| `DELETE /knowledge/documents/{name}` | `204`; uploaded documents only |
 
 ## What the model is sent
 

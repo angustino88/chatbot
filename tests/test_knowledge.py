@@ -13,7 +13,6 @@ from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 from app import knowledge_check
 from app.assistant.documents import SECTION_CHARS, DocumentError, read_document
 from app.assistant.knowledge_base import (
-    EXAMPLES_DIR,
     MAX_SECTIONS,
     PART_CHARS,
     KnowledgeBase,
@@ -181,7 +180,7 @@ def test_files_that_cannot_be_used_say_why(tmp_path):
 
 
 async def test_short_documents_are_returned_whole():
-    library = await KnowledgeBase(EXAMPLES_DIR).library()
+    library = await KnowledgeBase().library()  # the bundled examples
     results = library.search("anything")["results"]
     assert len(results) == sum(len(d.sections) for d in library.documents) == 2
 
@@ -300,7 +299,7 @@ def test_the_folder_setting(tmp_path):
     def settings(value: str) -> Settings:
         return Settings(_env_file=None, KNOWLEDGE_DIR=value)
 
-    assert settings("").knowledge_dir == EXAMPLES_DIR
+    assert settings("").knowledge_dir is None
     assert settings(str(tmp_path)).knowledge_dir == tmp_path
     with pytest.raises(ValueError, match="does not exist"):
         KnowledgeBase(tmp_path / "missing")

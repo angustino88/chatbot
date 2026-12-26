@@ -15,9 +15,12 @@ from pathlib import Path
 from app.assistant.knowledge_base import KnowledgeBase
 
 
-async def main(directory: Path, question: str | None) -> bool:
-    library = await KnowledgeBase(directory).library()
-    print(f"{directory}: {len(library.documents)} documents")
+async def main(
+    directory: Path | None, question: str | None, uploads: Path | None = None
+) -> bool:
+    library = await KnowledgeBase(directory, uploads).library()
+    where = " and ".join(str(p) for p in (directory, uploads) if p)
+    print(f"{where or 'Bundled examples'}: {len(library.documents)} documents")
     for document in library.documents:
         size = sum(len(s.body) for s in document.sections)
         extent = f"{document.pages} pages, " if document.pages else ""
@@ -40,15 +43,17 @@ async def main(directory: Path, question: str | None) -> bool:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("question", nargs="?")
-    parser.add_argument("--dir", type=Path, help="instead of KNOWLEDGE_DIR")
+    parser.add_argument("--dir", type=Path, help="instead of the configured folders")
     args = parser.parse_args()
     logging.disable()  # the report below says the same
-    folder = args.dir
+    folder, upload_folder = args.dir, None
     if folder is None:
         from app.settings import get_settings
 
         folder = get_settings().knowledge_dir
+        upload_folder = get_settings().knowledge_upload_dir
     try:
-        sys.exit(0 if asyncio.run(main(folder, args.question)) else 1)
+        ok = asyncio.run(main(folder, args.question, upload_folder))
+        sys.exit(0 if ok else 1)
     except ValueError as exc:
         sys.exit(str(exc))

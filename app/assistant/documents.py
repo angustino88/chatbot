@@ -20,6 +20,7 @@ from pypdf import PdfReader
 
 SECTION_CHARS = 1500
 MAX_FILE_BYTES = 20 * 1024 * 1024
+TOO_LARGE = f"larger than {MAX_FILE_BYTES // 1024**2} MB"
 
 _HEADING = re.compile(r"^ {0,3}(#{1,6})\s+(.*?)(?:\s+#+)?\s*$")
 _FENCE = re.compile(r"^ {0,3}(```|~~~)")
@@ -30,7 +31,7 @@ Line = tuple[int, str]  # heading level (0: ordinary text) and the text
 
 
 class DocumentError(Exception):
-    """The file cannot be used. The message tells its owner why."""
+    """The file cannot be used. The message tells its owner why; the cause is for the log."""
 
 
 @dataclass(frozen=True)
@@ -241,25 +242,29 @@ READERS: dict[str, Callable[[Path, str], Document]] = {
 }
 
 
+def check_supported(name: str) -> None:
+    suffix = Path(name).suffix
+    if suffix.lower() not in READERS:
+        raise DocumentError(
+            f"{suffix or 'a file without extension'} is not supported; use {', '.join(READERS)}"
+        )
+
+
 def read_document(path: Path) -> Document:
     """Raises :class:`DocumentError` with the reason when the file cannot be used."""
-    reader = READERS.get(path.suffix.lower())
-    if reader is None:
-        raise DocumentError(
-            f"{path.suffix or 'a file without extension'} is not supported; use {', '.join(READERS)}"
-        )
+    check_supported(path.name)
     if path.stat().st_size > MAX_FILE_BYTES:
-        raise DocumentError(f"larger than {MAX_FILE_BYTES // 1024**2} MB")
+        raise DocumentError(TOO_LARGE)
     title = " ".join(re.split(r"[\s_-]+", path.stem)).strip() or path.name
     try:
-        document = reader(path, title[0].upper() + title[1:])
+        document = READERS[path.suffix.lower()](path, title[0].upper() + title[1:])
     except DocumentError:
         raise
     except (
         Exception
     ) as exc:  # the parsers raise many kinds for a damaged or protected file
         raise DocumentError(
-            f"cannot be read ({type(exc).__name__}); it may be damaged or password protected"
+            "cannot be read; it may be damaged or password protected"
         ) from exc
     if not document.sections:
         raise DocumentError("holds no text")

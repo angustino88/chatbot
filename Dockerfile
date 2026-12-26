@@ -57,6 +57,9 @@ RUN chown fastapi:fastapi /app && \
     chmod -R 550 /app && \
     chmod +x /app/.venv/bin/uvicorn
 
+# Uploaded lab documents: a new volume mounted here takes over this owner
+RUN mkdir -p /data/knowledge && chown -R fastapi:fastapi /data
+
 # Switch to the non-root user
 USER fastapi
 

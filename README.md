@@ -1,7 +1,8 @@
 # LabMango booking assistant
 
 A chat assistant for LabMango bench bookings, served over a WebSocket. Users can find free benches, book
-them, view, move or cancel their own bookings, ask about the booking rules, check how busy the lab is, and check
+them, view, move or cancel their own bookings, ask about the booking rules and the lab's own policies, rules and
+procedures (answered from [your documents](#lab-documents), with the source), check how busy the lab is, and check
 the live status of a bench, its computer and its equipment ("is DEMO-C-00969 free?", "which computers are
 offline in Room 101?", "what is on RF Bench 7?"). Lab coordinators can also query the equipment inventory:
 find units with their status, product model, serial number, location, loan and calibration, and count them
@@ -113,6 +114,57 @@ logged with its status and OAuth error code, never the secret.
 The gateway must pass tool calls through and return token usage in its responses, or the usage report and
 the token limits see zero.
 
+## Lab documents
+
+The assistant answers questions about policies, rules, safety and procedures ("may I bring a visitor?", "summarize
+the laser safety rules") only from documents you provide, and names the document and the section or page. When
+they do not cover a question, it is told to say so.
+
+There are two ways to provide them, and both can be used together:
+
+- **Upload in LabMango.** Lab Administrators (permission `workbook.import`) add, replace and delete documents on the
+  page **Assistant documents**. It needs `KNOWLEDGE_UPLOAD_DIR`, a writable folder that the compose files set to the
+  volume `knowledge_uploads` (back it up), and `CORS_ALLOWED_ORIGINS`, the address of the web app. A file is
+  checked first: one that cannot be read is refused and never replaces the version in use.
+- **A folder on the server.** Set `KNOWLEDGE_DIR` in `.env` to it. Subfolders are included, and the compose files mount
+  it read-only. The page lists these files but cannot change them.
+
+Check what the assistant can read, and what it finds for some key words:
+
+```bash
+uv run python -m app.knowledge_check "visitor badge"
+docker compose -f docker-compose.dev.yml exec app python -m app.knowledge_check "visitor badge"
+```
+
+New, changed and removed files count from the next question on; no restart is needed.
+
+| File | Read as |
+| --- | --- |
+| `.md`, `.markdown` | Sections by `#` headings. HTML comments are left out |
+| `.docx` | Sections by heading styles, with lists and tables. Tracked changes are read as accepted. Left out: automatic numbers ("3.2"), footnotes, headers and footers |
+| `.pdf` | One section per page. Scanned pages need OCR first |
+| `.txt` | Plain text without sections |
+
+Other files (`.doc` too), files over 20 MB, and damaged or password-protected files are skipped with the reason, in the log
+and in the check. Clear headings give better answers and sources.
+
+**Who can read them:** every user of the assistant can ask about every document, and the text goes to the
+configured LLM provider. Leave out documents that are not meant for all of them.
+
+While there is no document in either place, the assistant uses the examples in
+[app/assistant/knowledge](app/assistant/knowledge). They are not real policies: add your own before deployment.
+
+### Document endpoints
+
+The web app calls these with the user's LabMango access token as `Authorization: Bearer`. The chatbot asks LabMango
+who that is on every request and answers `403` without `workbook.import`. Errors are `{"error": {"code", "message"}}`.
+
+| Request | Result |
+| --- | --- |
+| `GET /knowledge/documents` | `{"data": {documents, can_upload, max_file_bytes, accepted_extensions}}` |
+| `PUT /knowledge/documents/{name}?replace=false` | The body is the file. `409 document_exists` unless `replace=true`; `422 document_unusable` with the reason when it cannot be read |
+| `DELETE /knowledge/documents/{name}` | `204`; uploaded documents only |
+
 ## What the model is sent
 
 Each question is sent with only the context it needs. This keeps answers on topic with small models and saves tokens:
@@ -121,7 +173,8 @@ Each question is sent with only the context it needs. This keeps answers on topi
   tools. From the rest, the chatbot offers those the conversation is about, going by words in English and Vietnamese.
   When a message does not say, all are offered, and the model can ask for the ones it misses. Set
   `TOOL_ROUTING=false` to always offer all permitted tools.
-- **Guidelines.** Once they are longer than about a page, only the sections that match the question.
+- **Lab documents.** Once they are longer than about a page together, only the sections that match the question, or
+  one part of a document the user asked to go through.
 - **History.** At most `HISTORY_MAX_TURNS` (12) user turns and about `HISTORY_MAX_TOKENS` (8000) tokens. Old tool
   results are shortened first; old turns are dropped only when that is not enough.
 
@@ -204,8 +257,5 @@ uv run pre-commit run --all-files   # ruff, formatting, gitleaks
 
 The tests use a scripted model (`pydantic_ai.models.function.FunctionModel`) and a mocked LabMango API
 (`respx`).
-
-The lab guidelines in [app/assistant/knowledge](app/assistant/knowledge) are examples. Replace them with
-your approved policies before deployment.
 
 No license is granted by this README. Confirm that you have permission before redistributing the project.

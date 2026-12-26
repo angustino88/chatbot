@@ -22,6 +22,18 @@ services:
       REDIS_HOST: redis
       REDIS_PORT: 6379
       REDIS_PASSWORD: ""
+      KNOWLEDGE_DIR: ${KNOWLEDGE_DIR:+/knowledge}
+      KNOWLEDGE_UPLOAD_DIR: /data/knowledge
+    volumes:
+      # The lab documents. KNOWLEDGE_DIR in .env is a folder on this machine; its files must be readable by uid 10001.
+      - type: bind
+        source: ${KNOWLEDGE_DIR:-./app/assistant/knowledge}
+        target: /knowledge
+        read_only: true
+        bind:
+          create_host_path: false
+      # Documents uploaded by lab administrators. Back this volume up.
+      - knowledge_uploads:/data/knowledge
     depends_on:
       redis:
         condition: service_healthy
@@ -45,6 +57,9 @@ services:
           create_host_path: false
     depends_on:
       - app
+
+volumes:
+  knowledge_uploads:
 
 networks:
   cache:

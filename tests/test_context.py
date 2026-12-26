@@ -1,4 +1,4 @@
-"""What reaches the model: offered tools, guideline sections, name suggestions and history."""
+"""What reaches the model: offered tools, name suggestions and history."""
 
 import json
 
@@ -16,7 +16,6 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import FunctionModel
 
-from app.assistant import knowledge_base as kb
 from app.assistant.agent import agent
 from app.assistant.skills import (
     ALL_SKILLS,
@@ -50,6 +49,9 @@ QUESTIONS = [
     ("what are the approval rules?", ""),
     ("Đặt bàn RF 7 ngày mai 9h đến 12h", ""),
     ("hủy lịch của tôi", ""),
+    ("am I allowed to eat at my desk?", ""),
+    ("what is the visitor policy?", ""),
+    ("quy trình an toàn hóa chất là gì?", ""),
     ("which computers are offline in Room 101?", STATUS),
     ("what is on RF Bench 7?", STATUS),
     ("how busy is the lab?", STATUS),
@@ -202,27 +204,7 @@ async def test_the_prompt_only_grows_from_turn_to_turn(make_conversation):
     assert seen[1][: len(seen[0])] == seen[0] and seen[2][: len(seen[1])] == seen[1]
 
 
-# Guidelines ----------------------------------------------------------------------------
-
-
-def test_short_guidelines_are_returned_whole():
-    sections = kb.load_sections()
-    text = kb.search("anything", sections)
-    assert all(s.body in text for s in sections)
-
-
-def test_long_guidelines_are_narrowed_to_the_matching_sections():
-    filler = "Keep the area tidy and label every cable that you leave behind.\n" * 12
-    topics_ = ["Cleaning", "Visitors", "Parking", "Fire drills", "Waste", "Tools"]
-    pages = "\n".join(f"## {t}\n{filler}" for t in topics_)
-    pages += "\n## Weekends\n### Approval\nWeekend bookings need approval by Thursday."
-    sections = tuple(kb.split_sections("# Lab rules\n" + pages, "rules"))
-    text = kb.search("weekend booking approval", sections)
-    assert text.startswith("Lab rules > Weekends > Approval")
-    assert "Parking" not in text
-
-    nothing = kb.search("zeppelin", sections)
-    assert "No section matches" in nothing and "Lab rules > Parking" in nothing
+# Text ranking --------------------------------------------------------------------------
 
 
 def test_bm25_prefers_the_rarer_word_and_ignores_accents():

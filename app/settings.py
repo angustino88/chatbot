@@ -2,6 +2,7 @@
 
 import json
 from functools import lru_cache
+from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import Field, SecretStr, field_validator, model_validator
@@ -195,6 +196,23 @@ class Settings(BaseSettings):
     )
     TURN_TIMEOUT_SECONDS: float = Field(default=90.0, gt=0)
 
+    # Lab documents -------------------------------------------------------------
+    KNOWLEDGE_DIR: str = Field(
+        default="",
+        description="Folder with the lab's policies, rules and procedures (.md, .txt, .docx, .pdf); every user "
+        "of the assistant can read all of it",
+    )
+    KNOWLEDGE_UPLOAD_DIR: str = Field(
+        default="",
+        description="Writable folder for documents that lab administrators upload in LabMango. Empty turns "
+        "uploading off",
+    )
+    CORS_ALLOWED_ORIGINS: str = Field(
+        default="",
+        description="Comma-separated origins of the LabMango web app, e.g. https://labmango.example.com. Browsers "
+        "need it for the document pages; the chat does not",
+    )
+
     # WebSocket ---------------------------------------------------------------
     AUTH_TIMEOUT_SECONDS: float = Field(default=10.0, gt=0)
     HEARTBEAT_INTERVAL_SECONDS: float = Field(default=15.0, ge=1)
@@ -269,6 +287,19 @@ class Settings(BaseSettings):
             "LLM_MAX_OUTPUT_TOKENS": self.LLM_MAX_OUTPUT_TOKENS,
         }
         return _EndpointSettings(**{**limits, **values})
+
+    @property
+    def knowledge_dir(self) -> Path | None:
+        return Path(self.KNOWLEDGE_DIR) if self.KNOWLEDGE_DIR else None
+
+    @property
+    def knowledge_upload_dir(self) -> Path | None:
+        return Path(self.KNOWLEDGE_UPLOAD_DIR) if self.KNOWLEDGE_UPLOAD_DIR else None
+
+    @property
+    def cors_allowed_origins(self) -> list[str]:
+        origins = (o.strip().rstrip("/") for o in self.CORS_ALLOWED_ORIGINS.split(","))
+        return [o for o in origins if o]
 
     @property
     def llm_oauth(self) -> bool:

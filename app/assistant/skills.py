@@ -21,7 +21,7 @@ STATUS = "status"
 EQUIPMENT = "equipment"
 LOAD_MORE = "load_more_tools"
 
-# Tools not listed here (bookings, rules, projects, a named bench's status, buttons) are always offered.
+# Tools not listed here (bookings, rules, lab documents, projects, a named bench's status, buttons) are always offered.
 SKILL_TOOLS: dict[str, frozenset[str]] = {
     STATUS: frozenset(
         {"resource_details", "find_resources_by_status", "list_rooms", "lab_overview"}
@@ -48,7 +48,9 @@ SKILL_PERMISSION = {EQUIPMENT: LAB_OPERATIONS}
 _BOOKING = (
     r"book|reserv|cancel|resched|extend|postpone|shorten|slot|availab|free\b|project|rule|polic|guideline"
     r"|approv|bk-?\d"
+    r"|safety|procedure|sops?\b|handbook|regulation|allowed|permitted|visitor"
     r"|dat (ban|lich|cho|truoc|phong)|huy\b|lich\b|gia han|doi (gio|lich|ngay)|con trong|quy dinh|noi quy|du an"
+    r"|chinh sach|an toan|quy trinh|duoc phep"
 )
 _TOPICS = {
     STATUS: (

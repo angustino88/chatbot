@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from pydantic_ai.models import Model
 from pydantic_ai.settings import ModelSettings
 
+from app.assistant.knowledge_base import KnowledgeBase
 from app.conversation.store import SessionStore
 from app.conversation.usage import Budget, MemoryCounters, Pricing, UsageMeter
 from app.labmango.client import LabMangoClient
@@ -21,6 +22,7 @@ class Services:
     model: Model
     client_factory: Callable[[str], LabMangoClient]
     model_settings: ModelSettings | None = None
+    knowledge: KnowledgeBase = field(default_factory=KnowledgeBase)
     meter: UsageMeter = field(default_factory=lambda: UsageMeter(MemoryCounters()))
     closers: list[Callable[[], Awaitable[None]]] = field(default_factory=list)
 

@@ -32,7 +32,7 @@ SHORTENED = "… shortened; call the tool again for the rest"
 # What later turns can still need from a row: which thing it was, and its state.
 ROW_KEYS = frozenset(
     "name bench bench_id project_id equipment_id booking_id code sku serial_number when starts_at ends_at "
-    "status location room total count summary now_at need missing can_change".split()
+    "status location room total count summary now_at need missing can_change document section".split()
 )
 
 

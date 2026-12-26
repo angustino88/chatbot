@@ -2,10 +2,13 @@
 
 import json
 from functools import lru_cache
+from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from app.assistant.knowledge_base import EXAMPLES_DIR
 
 
 # Request fields the chatbot itself fills in.
@@ -195,6 +198,13 @@ class Settings(BaseSettings):
     )
     TURN_TIMEOUT_SECONDS: float = Field(default=90.0, gt=0)
 
+    # Lab documents -------------------------------------------------------------
+    KNOWLEDGE_DIR: str = Field(
+        default="",
+        description="Folder with the lab's policies, rules and procedures (.md, .txt, .docx, .pdf); every user "
+        "of the assistant can read all of it. Empty uses the bundled examples",
+    )
+
     # WebSocket ---------------------------------------------------------------
     AUTH_TIMEOUT_SECONDS: float = Field(default=10.0, gt=0)
     HEARTBEAT_INTERVAL_SECONDS: float = Field(default=15.0, ge=1)
@@ -269,6 +279,10 @@ class Settings(BaseSettings):
             "LLM_MAX_OUTPUT_TOKENS": self.LLM_MAX_OUTPUT_TOKENS,
         }
         return _EndpointSettings(**{**limits, **values})
+
+    @property
+    def knowledge_dir(self) -> Path:
+        return Path(self.KNOWLEDGE_DIR) if self.KNOWLEDGE_DIR else EXAMPLES_DIR
 
     @property
     def llm_oauth(self) -> bool:

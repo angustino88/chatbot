@@ -12,6 +12,7 @@ from fastapi import FastAPI, HTTPException, Query, Request, WebSocket
 from fastapi.responses import JSONResponse
 from redis.asyncio import Redis
 
+from app.assistant.knowledge_base import KnowledgeBase
 from app.assistant.llm import build_chat_model
 from app.conversation.store import RedisSessionStore
 from app.conversation.usage import RedisCounters, UsageMeter
@@ -53,6 +54,7 @@ def build_services(settings: Settings) -> Services:
         store=store,
         model=chat.model,
         model_settings=chat.settings,
+        knowledge=KnowledgeBase(settings.knowledge_dir),
         meter=UsageMeter(
             RedisCounters(redis), retention_days=settings.USAGE_RETENTION_DAYS
         ),
@@ -67,6 +69,8 @@ def create_app(services: Services | None = None) -> FastAPI:
         app.state.services = services or build_services(get_settings())
         if not await app.state.services.store.ping():
             logger.error("Session store (Redis) is not reachable")
+        # Read now, so the first question does not wait and unusable files show in the startup log
+        await app.state.services.knowledge.library()
         yield
         await app.state.services.aclose()
 

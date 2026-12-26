@@ -11,6 +11,7 @@ from app.labmango.models import BookingPolicy, CurrentUser, NamedRef
 
 from .actions import PendingAction
 from .clock import Clock
+from .knowledge_base import KnowledgeBase
 from .skills import ALL_SKILLS, allowed_skills
 
 StatusCallback = Callable[[str], Awaitable[None]]
@@ -39,6 +40,7 @@ class AssistantDeps:
     user: CurrentUser
     clock: Clock
     status: StatusCallback = _no_status
+    knowledge: KnowledgeBase = field(default_factory=KnowledgeBase)
     # Tool groups offered in this turn. Fixed for the turn, so the prompt does not change between model calls.
     skills: frozenset[str] = ALL_SKILLS
     # Shared across the turns of one connection (policy is cached by the backend for 5 minutes).

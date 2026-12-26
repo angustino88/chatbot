@@ -34,6 +34,7 @@ from app.assistant.deps import (
     SessionExpired,
     StatusCallback,
 )
+from app.assistant.knowledge_base import KnowledgeBase
 from app.assistant.skills import allowed_skills, next_skills
 from app.labmango.client import ApiError, LabMangoClient
 from app.labmango.models import CurrentUser
@@ -59,7 +60,7 @@ MAX_MESSAGE_CHARS = 2000
 TROUBLE = "Sorry, I ran into a problem answering that. Please try again in a moment."
 TOO_MUCH_WORK = (
     "That question needs more lookups than I can do for one message. "
-    "Could you ask about one bench, template or kind of equipment at a time?"
+    "Could you ask about one bench, document, template or kind of equipment at a time?"
 )
 BUDGET_REACHED = {
     "user": "You have reached today's limit for the assistant. It resets at 00:00 UTC; "
@@ -83,8 +84,8 @@ def bot_message(
 def greeting(user: CurrentUser) -> dict[str, Any]:
     return bot_message(
         f"Hi {user.name}! I'm the LabMango booking assistant. I can find a free bench and book it, "
-        "show, move or cancel your bookings, explain the booking rules, and tell you how busy the lab is. "
-        "What do you need?"
+        "show, move or cancel your bookings, answer questions about the lab's rules and policies, "
+        "and tell you how busy the lab is. What do you need?"
     )
 
 
@@ -96,6 +97,7 @@ class Conversation:
     user: CurrentUser
     clock: Clock
     model: Model
+    knowledge: KnowledgeBase = field(default_factory=KnowledgeBase)
     max_turns: int = 12
     max_history_tokens: int = 8000
     tool_routing: bool = True
@@ -264,6 +266,7 @@ class Conversation:
                 user=self.user,
                 clock=self.clock,
                 status=status,
+                knowledge=self.knowledge,
                 cache=self.cache,
                 skills=skills,
             )

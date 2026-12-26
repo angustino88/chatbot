@@ -17,7 +17,7 @@ browser widget ──WebSocket──▶ transport/websocket.py   auth, heartbeat
 | Package | Responsibility |
 | --- | --- |
 | `app/labmango` | Typed async client for the LabMango API. Unwraps the `{data, meta}` envelope and raises `ApiError(status, code, message, details, request_id)` for the `{error}` envelope. `BackendUnavailable` covers network failures and timeouts. |
-| `app/assistant` | The agent, its instructions and tools (`agent.py`), which tools a turn offers (`skills.py`), guideline search (`knowledge_base.py`), text matching (`text.py`), the chat model for the configured endpoints (`llm.py`), the per-turn dependencies (`deps.py`), pending write actions (`actions.py`) and the user's time zone (`clock.py`). |
+| `app/assistant` | The agent, its instructions and tools (`agent.py`), which tools a turn offers (`skills.py`), the lab documents (`documents.py` reads the files, `knowledge_base.py` searches them), text matching (`text.py`), the chat model for the configured endpoints (`llm.py`), the per-turn dependencies (`deps.py`), pending write actions (`actions.py`) and the user's time zone (`clock.py`). |
 | `app/conversation` | The turn engine (`engine.py`), the history kept between turns (`history.py`), session persistence (`store.py`, Redis or in-memory), and token measurement and budget (`usage.py`). |
 | `app/transport` | WebSocket protocol models, the connection loop, and the `Services` container built at startup. |
 
@@ -47,7 +47,7 @@ The chatbot has no rules of its own about overlaps, durations, approval or downt
 
 ## Tools
 
-Read tools: `get_booking_rules`, `read_lab_guidelines`, `find_projects`, `find_available_benches`,
+Read tools: `get_booking_rules`, `search_lab_documents`, `read_lab_document`, `find_projects`, `find_available_benches`,
 `list_my_bookings`, `get_booking_by_code`, `lab_overview`, `present_choices`.
 
 Resource status tools (read only, every Labs role may use them): `check_resource_status` (a bench by name or
@@ -107,9 +107,9 @@ rooms, overview) and `equipment` (inventory and bench setup). All others are alw
 To add a tool to a skill, list it in `SKILL_TOOLS`; to teach the router a word, extend `_TOPICS` and add the
 question to `QUESTIONS` in `tests/test_context.py`.
 
-**Guidelines.** `read_lab_guidelines` takes key words. Guidelines up to 4,000 characters in total are returned
-whole. Longer ones are split at their headings and ranked with BM25; the best 4 sections are returned, or the list
-of section titles when none matches.
+**Lab documents.** `search_lab_documents` takes key words. Documents up to 4,000 characters in total are returned
+whole. Longer ones are split at their headings (PDFs at their pages) and ranked with BM25; the best 4 sections of at
+most 1,500 characters are returned, or the document titles when none matches. See [Lab documents](#lab-documents).
 
 **Names.** When no bench has the name the user typed, the tools add `did_you_mean` with similar names of benches in
 service (the first 300, cached per connection). Names with other numbers are never suggested, and the model must
@@ -161,6 +161,24 @@ lets only one turn run per session at a time, for example when a duplicated brow
 ## Backend TLS
 
 The backend's TLS certificate is verified. Use `LABMANGO_CA_BUNDLE` for a private certificate authority.
+
+## Lab documents
+
+`KNOWLEDGE_DIR` is a folder of Markdown, text, Word and PDF files. `KnowledgeBase` reads it at startup. Each question
+to it compares modification times and sizes, and reads only new and changed files, in a thread. A file that cannot be
+used is skipped with a reason; it never stops the others. If the whole folder disappears, the last documents stay in
+use. A `KNOWLEDGE_DIR` that does not exist at startup stops the start.
+
+- Every result names its document and its section or page, and the instructions tell the model to cite it, to answer
+  only from the text, and to say when the documents do not cover a question. This is an instruction, not a check
+  in code.
+- `get_booking_rules` stays the authority for what LabMango enforces. The model gives that rule when a document differs.
+- The search ignores accents and matches words, not meaning, so the model sends synonyms, in English and in the
+  user's language.
+- `read_lab_document` lists the documents, or returns one in parts of about 12,000 characters.
+- Word files are read from their XML, because python-docx leaves out content controls and tracked insertions. Two
+  documents with the same title get their file name added.
+- There are no permissions per document: every user of the assistant can read the whole folder.
 
 ## Equipment by specification
 
